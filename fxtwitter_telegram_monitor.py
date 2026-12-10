@@ -21,6 +21,7 @@ import requests
 from dotenv import load_dotenv
 
 
+APP_VERSION = "2.2"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -432,6 +433,36 @@ def download_media(kind: str, urls: list[str], index: int) -> DownloadedMedia | 
     return None
 
 
+def _mojibake_score(value: str) -> int:
+    """Score common UTF-8-as-Latin-1/Windows-1252 corruption markers."""
+    markers = ("Ã", "Ã", "Ã", "Ã", "Ã¢â¬", "Ã¯Â¿Â½", "Ã°Å¸", "ï¿½")
+    return sum(value.count(marker) * (2 if len(marker) > 1 else 1) for marker in markers)
+
+
+def repair_mojibake(value: str) -> str:
+    """Repair text decoded as Latin-1/Windows-1252 instead of UTF-8."""
+    current = str(value)
+    for _ in range(3):
+        score = _mojibake_score(current)
+        if score == 0:
+            break
+        best = current
+        best_score = score
+        for legacy_encoding in ("latin-1", "cp1252"):
+            try:
+                candidate = current.encode(legacy_encoding).decode("utf-8")
+            except (UnicodeEncodeError, UnicodeDecodeError):
+                continue
+            candidate_score = _mojibake_score(candidate)
+            if candidate_score < best_score:
+                best = candidate
+                best_score = candidate_score
+        if best == current:
+            break
+        current = best
+    return current
+
+
 def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | None = None) -> Any:
     url = f"{TG_BASE}/{method}"
     if files is None:
@@ -455,7 +486,7 @@ def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | Non
 
 def clean_news_text(status: dict[str, Any]) -> str:
     """Return only the news text, without author labels, source credits or X links."""
-    text = str(status.get("text") or "").strip()
+    text = repair_mojibake(str(status.get("text") or "")).strip()
     # Remove standalone source/credit lines and common parenthesized credits.
     text = re.sub(
         r"(?im)^\s*[\[(]?\s*(?:source|via|credit)\s*:\s*.*?[\)\]]?\s*$",
@@ -471,12 +502,15 @@ def clean_news_text(status: dict[str, Any]) -> str:
 
 
 def send_text(text: str) -> None:
+    # Repair text at the final Telegram-output boundary, including bot replies.
+    text = repair_mojibake(text)
     if len(text) > 4000:
         text = text[:3980].rstrip() + "â¦"
     telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"})
 
 
 def send_one_media(media: DownloadedMedia, caption: str) -> None:
+    caption = repair_mojibake(caption)
     method = "sendPhoto" if media.kind == "photo" else "sendVideo"
     field = "photo" if media.kind == "photo" else "video"
     files = {field: (media.filename, media.data, media.content_type)}
@@ -487,6 +521,7 @@ def send_one_media(media: DownloadedMedia, caption: str) -> None:
 
 
 def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
+    caption = repair_mojibake(caption)
     # Telegram albums accept 2â10 items. X posts normally have fewer than 10.
     for start in range(0, len(media_items), 10):
         chunk = media_items[start : start + 10]
@@ -754,6 +789,7 @@ def monitor_loop() -> None:
 
 
 def main() -> None:
+    log.info("FxTwitter Telegram Monitor v%s starting", APP_VERSION)
     if not BOT_TOKEN or not CHAT_ID:
         raise SystemExit("ÐÐ°Ð¿Ð¾Ð»Ð½Ð¸ BOT_TOKEN Ð¸ CHAT_ID Ð² Ð¿ÐµÑÐµÐ¼ÐµÐ½Ð½ÑÑ Ð¾ÐºÑÑÐ¶ÐµÐ½Ð¸Ñ Bothost.")
     if INITIAL_CHECK_INTERVAL < 60:
@@ -769,4 +805,5 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
