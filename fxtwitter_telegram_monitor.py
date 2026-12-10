@@ -21,21 +21,25 @@ import requests
 from dotenv import load_dotenv
 
 
-APP_VERSION = "2.2"
+APP_VERSION = "2.3"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
 INITIAL_ACCOUNTS = [x.strip().lstrip("@").lower() for x in os.getenv("ACCOUNTS", "").split(",") if x.strip()]
-INITIAL_CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "900"))  # 15 minutes by default
-FETCH_COUNT = 100  # FxTwitter API v2 maximum page size
+INITIAL_CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "600"))  # 10 minutes by default
+# Public FxTwitter instances commonly cap the page size at 20, and a larger
+# value can be answered with 404. Override with FETCH_COUNT in the environment.
+FETCH_COUNT = int(os.getenv("FETCH_COUNT", "20"))
 MAX_PAGES_PER_CHECK = 5
 WITH_REPLIES = os.getenv("WITH_REPLIES", "false").lower() in {"1", "true", "yes", "on"}
 SEND_STARTUP_MESSAGE = os.getenv("SEND_STARTUP_MESSAGE", "true").lower() in {"1", "true", "yes", "on"}
 DB_PATH = BASE_DIR / "fxtwitter_monitor.sqlite3"
 FETCH_RETRIES = 3
 FETCH_RETRY_DELAY = 2.0
+# After this many failed cycles in a row for one account, tell the admin once.
+FAILURE_ALERT_THRESHOLD = 6
 
 # Telegram Bot API cloud upload limits are 50 MB for video/other files and
 # 10 MB for photos. Keep a little margin below those limits.
@@ -68,6 +72,10 @@ class DownloadedMedia:
     content_type: str
     data: bytes
 
+
+# --------------------------------------------------------------------------
+# Database
+# --------------------------------------------------------------------------
 
 def db_connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -208,6 +216,10 @@ def mark_seen(conn: sqlite3.Connection, handle: str, post_id: str) -> None:
     conn.commit()
 
 
+# --------------------------------------------------------------------------
+# FxTwitter
+# --------------------------------------------------------------------------
+
 def parse_statuses(data: dict[str, Any]) -> list[dict[str, Any]]:
     out = []
     for item in data.get("results") or []:
@@ -225,14 +237,15 @@ def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
     if WITH_REPLIES:
         params["with_replies"] = "1"
 
+    retry_codes = {404, 429, 500, 502, 503, 504}
     last_error: Exception | None = None
     for attempt in range(1, FETCH_RETRIES + 1):
         try:
             response = session.get(url, params=params, timeout=(15, 45))
             if response.status_code == 204:
                 return {"code": 204, "results": []}
-            # FxTwitter sometimes returns transient 404/500 for busy accounts.
-            if response.status_code in {404, 429, 500, 502, 503, 504} and attempt < FETCH_RETRIES:
+            # FxTwitter sometimes returns transient 404/5xx for busy accounts.
+            if response.status_code in retry_codes and attempt < FETCH_RETRIES:
                 log.warning(
                     "FxTwitter temporary %s for @%s (attempt %d/%d)",
                     response.status_code,
@@ -246,7 +259,7 @@ def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
             payload = response.json()
             api_code = payload.get("code", response.status_code)
             if api_code != 200:
-                if api_code in {404, 429, 500, 502, 503, 504} and attempt < FETCH_RETRIES:
+                if api_code in retry_codes and attempt < FETCH_RETRIES:
                     log.warning(
                         "FxTwitter api code=%s for @%s (attempt %d/%d)",
                         api_code,
@@ -282,12 +295,12 @@ def get_new_posts(conn: sqlite3.Connection, handle: str) -> list[dict[str, Any]]
         for post in baseline:
             mark_seen(conn, handle, str(post["id"]))
         set_initialized(conn, handle)
-        log.info("@%s: first run â saved %d recent posts as baseline; no old posts sent", handle, len(baseline))
+        log.info("@%s: first run — saved %d recent posts as baseline; no old posts sent", handle, len(baseline))
         return []
 
     found: list[dict[str, Any]] = []
     cursor = None
-    for page_number in range(MAX_PAGES_PER_CHECK):
+    for _page_number in range(MAX_PAGES_PER_CHECK):
         payload = fetch_page(handle, cursor)
         posts = parse_statuses(payload)
         if not posts:
@@ -312,13 +325,12 @@ def get_new_posts(conn: sqlite3.Connection, handle: str) -> list[dict[str, Any]]
             break
         cursor = next_cursor
 
-    # Send oldest first so a burst of posts arrives in the correct order.
-    found.sort(key=lambda p: float(p.get("created_timestamp") or 0))
     # De-duplicate in case the upstream timeline repeats an item across pages.
     unique: dict[str, dict[str, Any]] = {}
     for post in found:
         unique[str(post["id"])] = post
-    return list(unique.values())
+    # Send oldest first so a burst of posts arrives in the correct order.
+    return sorted(unique.values(), key=lambda p: float(p.get("created_timestamp") or 0))
 
 
 def choose_video_urls(video: dict[str, Any]) -> list[str]:
@@ -433,41 +445,14 @@ def download_media(kind: str, urls: list[str], index: int) -> DownloadedMedia | 
     return None
 
 
-def _mojibake_score(value: str) -> int:
-    """Score common UTF-8-as-Latin-1/Windows-1252 corruption markers."""
-    markers = ("Ã", "Ã", "Ã", "Ã", "Ã¢â¬", "Ã¯Â¿Â½", "Ã°Å¸", "ï¿½")
-    return sum(value.count(marker) * (2 if len(marker) > 1 else 1) for marker in markers)
-
-
-def repair_mojibake(value: str) -> str:
-    """Repair text decoded as Latin-1/Windows-1252 instead of UTF-8."""
-    current = str(value)
-    for _ in range(3):
-        score = _mojibake_score(current)
-        if score == 0:
-            break
-        best = current
-        best_score = score
-        for legacy_encoding in ("latin-1", "cp1252"):
-            try:
-                candidate = current.encode(legacy_encoding).decode("utf-8")
-            except (UnicodeEncodeError, UnicodeDecodeError):
-                continue
-            candidate_score = _mojibake_score(candidate)
-            if candidate_score < best_score:
-                best = candidate
-                best_score = candidate_score
-        if best == current:
-            break
-        current = best
-    return current
-
+# --------------------------------------------------------------------------
+# Telegram
+# --------------------------------------------------------------------------
 
 def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | None = None) -> Any:
     url = f"{TG_BASE}/{method}"
     if files is None:
-        # Send text-only Bot API requests as JSON. This makes UTF-8 handling
-        # explicit and avoids form-encoding issues in some hosting proxies.
+        # Text-only Bot API requests go out as JSON, which is always UTF-8.
         response = requests.post(url, json=data, timeout=(20, 120))
     else:
         # For multipart requests, encode all textual fields as UTF-8 bytes.
@@ -486,7 +471,7 @@ def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | Non
 
 def clean_news_text(status: dict[str, Any]) -> str:
     """Return only the news text, without author labels, source credits or X links."""
-    text = repair_mojibake(str(status.get("text") or "")).strip()
+    text = str(status.get("text") or "").strip()
     # Remove standalone source/credit lines and common parenthesized credits.
     text = re.sub(
         r"(?im)^\s*[\[(]?\s*(?:source|via|credit)\s*:\s*.*?[\)\]]?\s*$",
@@ -502,15 +487,12 @@ def clean_news_text(status: dict[str, Any]) -> str:
 
 
 def send_text(text: str) -> None:
-    # Repair text at the final Telegram-output boundary, including bot replies.
-    text = repair_mojibake(text)
     if len(text) > 4000:
-        text = text[:3980].rstrip() + "â¦"
-    telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"})
+        text = text[:3980].rstrip() + "…"
+    telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True})
 
 
 def send_one_media(media: DownloadedMedia, caption: str) -> None:
-    caption = repair_mojibake(caption)
     method = "sendPhoto" if media.kind == "photo" else "sendVideo"
     field = "photo" if media.kind == "photo" else "video"
     files = {field: (media.filename, media.data, media.content_type)}
@@ -521,8 +503,7 @@ def send_one_media(media: DownloadedMedia, caption: str) -> None:
 
 
 def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
-    caption = repair_mojibake(caption)
-    # Telegram albums accept 2â10 items. X posts normally have fewer than 10.
+    # Telegram albums accept 2–10 items. X posts normally have fewer than 10.
     for start in range(0, len(media_items), 10):
         chunk = media_items[start : start + 10]
         if len(chunk) == 1:
@@ -538,7 +519,7 @@ def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
                 "type": item.kind,
                 "media": f"attach://{attach_name}",
             }
-            if idx == 0 and start == 0:
+            if idx == 0 and start == 0 and caption:
                 entry["caption"] = caption
             if item.kind == "video":
                 entry["supports_streaming"] = True
@@ -571,7 +552,7 @@ def forward_post(status: dict[str, Any], handle: str) -> None:
         return
 
     # Telegram media captions are limited to 1024 characters. Preserve longer
-    # news text by sending it as a separate message before the media album.
+    # news text by sending it as a separate message before the media.
     media_caption = caption
     if len(media_caption) > 1000:
         send_text(media_caption)
@@ -583,9 +564,10 @@ def forward_post(status: dict[str, Any], handle: str) -> None:
         else:
             send_media_group(downloaded, media_caption)
     except Exception as exc:
-        # If Telegram rejects the media, still send the cleaned news text only.
+        # If Telegram rejects the media, still send the cleaned news text only
+        # (unless it was already sent above as a separate message).
         log.exception("Media upload failed for X post %s: %s", status.get("id"), exc)
-        if caption:
+        if caption and media_caption:
             send_text(caption)
 
 
@@ -593,20 +575,28 @@ def send_admin_message(text: str) -> None:
     send_text(text)
 
 
+# --------------------------------------------------------------------------
+# Bot commands
+# --------------------------------------------------------------------------
+
 def parse_interval_argument(value: str) -> int:
     """Parse /interval value. A bare number means minutes; suffixes s/m/h work too."""
     match = re.fullmatch(r"\s*(\d+)\s*(s|sec|m|min|h|hour|hours)?\s*", value.lower())
     if not match:
-        raise ValueError("Ð£ÐºÐ°Ð¶Ð¸ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» ÑÐ¸ÑÐ»Ð¾Ð¼ Ð¼Ð¸Ð½ÑÑ, Ð½Ð°Ð¿ÑÐ¸Ð¼ÐµÑ /interval 15")
+        raise ValueError("Укажи интервал числом минут, например /interval 15")
     amount = int(match.group(1))
     unit = match.group(2) or "m"
     multiplier = 1 if unit in {"s", "sec"} else 60 if unit in {"m", "min"} else 3600
     seconds = amount * multiplier
     if seconds < 60:
-        raise ValueError("ÐÐ¸Ð½Ð¸Ð¼Ð°Ð»ÑÐ½ÑÐ¹ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» â 1 Ð¼Ð¸Ð½ÑÑÐ°")
+        raise ValueError("Минимальный интервал — 1 минута")
     if seconds > 86400:
-        raise ValueError("ÐÐ°ÐºÑÐ¸Ð¼Ð°Ð»ÑÐ½ÑÐ¹ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» â 24 ÑÐ°ÑÐ°")
+        raise ValueError("Максимальный интервал — 24 часа")
     return seconds
+
+
+def _extract_handle(argument: str) -> str:
+    return argument.strip().lstrip("@").split()[0].lower() if argument.strip() else ""
 
 
 def handle_bot_command(message: dict[str, Any]) -> None:
@@ -626,51 +616,57 @@ def handle_bot_command(message: dict[str, Any]) -> None:
 
     if command in {"/start", "/help"}:
         send_admin_message(
-            "ÐÐ¾Ð¼Ð°Ð½Ð´Ñ ÑÐ¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ñ X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð¾Ð¼:\n\n"
-            "/add USERNAME â Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ X\n"
-            "/remove USERNAME â ÑÐ±ÑÐ°ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ\n"
-            "/list â Ð¿Ð¾ÐºÐ°Ð·Ð°ÑÑ Ð°ÐºÐºÐ°ÑÐ½ÑÑ\n"
-            "/interval 15 â Ð¿ÑÐ¾Ð²ÐµÑÑÑÑ ÐºÐ°Ð¶Ð´ÑÐµ 15 Ð¼Ð¸Ð½ÑÑ\n"
-            "/interval 30m Ð¸Ð»Ð¸ /interval 1h â Ð´ÑÑÐ³Ð¸Ðµ Ð¸Ð½ÑÐµÑÐ²Ð°Ð»Ñ\n"
-            "/status â ÑÐ¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°\n"
-            "/help â ÑÑÐ° ÑÐ¿ÑÐ°Ð²ÐºÐ°\n\n"
-            "ÐÐ¾Ð²ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ ÑÐ½Ð°ÑÐ°Ð»Ð° ÑÐ¾ÑÑÐ°Ð½ÑÑÑ Ð¿Ð¾ÑÐ»ÐµÐ´Ð½Ð¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð¿Ð¾ÑÑÑ Ð½Ðµ Ð¿ÐµÑÐµÑÑÐ»Ð°ÑÑÑÑ."
+            "Команды управления X-мониторингом:\n\n"
+            "/add USERNAME — добавить аккаунт X\n"
+            "/remove USERNAME — убрать аккаунт\n"
+            "/list — показать аккаунты\n"
+            "/interval 15 — проверять каждые 15 минут\n"
+            "/interval 30m или /interval 1h — другие интервалы\n"
+            "/status — состояние мониторинга\n"
+            "/help — эта справка\n\n"
+            "Новые аккаунты сначала сохраняют последние публикации как исходную историю; "
+            "старые посты не пересылаются."
         )
         return
 
     if command == "/add":
-        handle = argument.strip().lstrip("@").split()[0].lower() if argument else ""
+        handle = _extract_handle(argument)
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
-            send_admin_message("Ð¤Ð¾ÑÐ¼Ð°Ñ: /add USERNAME\nÐÐ°Ð¿ÑÐ¸Ð¼ÐµÑ: /add PopCrave")
+            send_admin_message("Формат: /add USERNAME\nНапример: /add PopCrave")
             return
-        added = add_account(handle)
-        if added:
+        if add_account(handle):
             send_admin_message(
-                f"â ÐÐ¾Ð±Ð°Ð²Ð»ÐµÐ½ Ð°ÐºÐºÐ°ÑÐ½Ñ @{handle}. ÐÐ° ÑÐ»ÐµÐ´ÑÑÑÐµÐ¹ Ð¿ÑÐ¾Ð²ÐµÑÐºÐµ ÑÐ¾ÑÑÐ°Ð½Ñ ÐµÐ³Ð¾ ÑÐµÐºÑÑÐ¸Ðµ Ð¿Ð¾ÑÑÑ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¾ÑÐ¿ÑÐ°Ð²Ð»ÑÑÑÑÑ Ð½Ðµ Ð±ÑÐ´ÑÑ."
+                f"✅ Добавлен аккаунт @{handle}. При следующей проверке сохраню его текущие посты "
+                "как исходную историю; старые новости отправляться не будут."
             )
         else:
-            send_admin_message(f"â¹ï¸ @{handle} ÑÐ¶Ðµ Ð±ÑÐ» Ð² ÑÐ¿Ð¸ÑÐºÐµ. ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð²ÐºÐ»ÑÑÑÐ½.")
+            send_admin_message(f"ℹ️ @{handle} уже был в списке. Мониторинг включён.")
         return
 
     if command == "/remove":
-        handle = argument.strip().lstrip("@").split()[0].lower() if argument else ""
+        handle = _extract_handle(argument)
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
-            send_admin_message("Ð¤Ð¾ÑÐ¼Ð°Ñ: /remove USERNAME\nÐÐ°Ð¿ÑÐ¸Ð¼ÐµÑ: /remove PopCrave")
+            send_admin_message("Формат: /remove USERNAME\nНапример: /remove PopCrave")
             return
         if remove_account(handle):
-            send_admin_message(f"ð @{handle} ÑÐ´Ð°Ð»ÑÐ½ Ð¸Ð· Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð³Ð¾ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°.")
+            send_admin_message(f"🗑 @{handle} удалён из активного мониторинга.")
         else:
-            send_admin_message(f"ÐÐºÐºÐ°ÑÐ½Ñ @{handle} Ð½Ðµ Ð½Ð°Ð¹Ð´ÐµÐ½ Ð² Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð¼ ÑÐ¿Ð¸ÑÐºÐµ.")
+            send_admin_message(f"Аккаунт @{handle} не найден в активном списке.")
         return
 
     if command == "/list":
         accounts, interval = get_monitoring_config()
         if not accounts:
-            send_admin_message(f"Ð¡Ð¿Ð¸ÑÐ¾Ðº Ð°ÐºÐºÐ°ÑÐ½ÑÐ¾Ð² Ð¿ÑÑÑ.\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\nÐÐ¾Ð±Ð°Ð²Ñ Ð°ÐºÐºÐ°ÑÐ½Ñ ÐºÐ¾Ð¼Ð°Ð½Ð´Ð¾Ð¹ /add USERNAME")
-        else:
-            lines = [f"â¢ @{name}" for name in accounts]
             send_admin_message(
-                "ð¡ ÐÐºÑÐ¸Ð²Ð½ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ:\n" + "\n".join(lines) + f"\n\nÐÑÐµÐ³Ð¾: {len(accounts)}\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½."
+                f"Список аккаунтов пуст.\nИнтервал: {interval // 60} мин.\n"
+                "Добавь аккаунт командой /add USERNAME"
+            )
+        else:
+            lines = [f"• @{name}" for name in accounts]
+            send_admin_message(
+                "📡 Активные аккаунты:\n"
+                + "\n".join(lines)
+                + f"\n\nВсего: {len(accounts)}\nИнтервал: {interval // 60} мин."
             )
         return
 
@@ -678,29 +674,29 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         try:
             seconds = parse_interval_argument(argument)
         except ValueError as exc:
-            send_admin_message(f"â {exc}\nÐÑÐ¸Ð¼ÐµÑ: /interval 15")
+            send_admin_message(f"❌ {exc}\nПример: /interval 15")
             return
         set_check_interval(seconds)
         if seconds % 3600 == 0:
-            display = f"{seconds // 3600} Ñ."
+            display = f"{seconds // 3600} ч."
         elif seconds % 60 == 0:
-            display = f"{seconds // 60} Ð¼Ð¸Ð½."
+            display = f"{seconds // 60} мин."
         else:
-            display = f"{seconds} ÑÐµÐº."
-        send_admin_message(f"â ÐÐ½ÑÐµÑÐ²Ð°Ð» Ð¿ÑÐ¾Ð²ÐµÑÐºÐ¸ Ð¸Ð·Ð¼ÐµÐ½ÑÐ½: {display}. ÐÐ°ÑÑÑÐ¾Ð¹ÐºÐ° ÑÐ¾ÑÑÐ°Ð½ÐµÐ½Ð° Ð¸ Ð¿ÐµÑÐµÐ¶Ð¸Ð²ÑÑ Ð¿ÐµÑÐµÐ·Ð°Ð¿ÑÑÐº.")
+            display = f"{seconds} сек."
+        send_admin_message(f"✅ Интервал проверки изменён: {display}. Настройка сохранена и переживёт перезапуск.")
         return
 
     if command == "/status":
         accounts, interval = get_monitoring_config()
         send_admin_message(
-            "ð¢ ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
-            f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
-            f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n"
-            "Ð¤Ð¾ÑÐ¼Ð°Ñ ÑÐ²ÐµÐ´Ð¾Ð¼Ð»ÐµÐ½Ð¸Ð¹: ÑÐ¾Ð»ÑÐºÐ¾ ÑÐµÐºÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¸ Ð¼ÐµÐ´Ð¸Ð°, Ð±ÐµÐ· Ð¸Ð¼ÐµÐ½Ð¸ X-Ð°ÐºÐºÐ°ÑÐ½ÑÐ° Ð¸ ÑÑÑÐ»ÐºÐ¸ Ð½Ð° Ð¿Ð¾ÑÑ."
+            "🟢 Мониторинг запущен.\n"
+            f"Аккаунтов: {len(accounts)}\n"
+            f"Интервал: {interval // 60} мин.\n"
+            "Формат уведомлений: только текст новости и медиа, без имени X-аккаунта и ссылки на пост."
         )
         return
 
-    send_admin_message("ÐÐµÐ¸Ð·Ð²ÐµÑÑÐ½Ð°Ñ ÐºÐ¾Ð¼Ð°Ð½Ð´Ð°. ÐÐ°Ð¿Ð¸ÑÐ¸ /help Ð´Ð»Ñ ÑÐ¿Ð¸ÑÐºÐ° ÐºÐ¾Ð¼Ð°Ð½Ð´.")
+    send_admin_message("Неизвестная команда. Напиши /help для списка команд.")
 
 
 def bot_updates_loop() -> None:
@@ -720,7 +716,7 @@ def bot_updates_loop() -> None:
                 raise RuntimeError(f"Telegram getUpdates failed: {payload}")
             for update in payload.get("result") or []:
                 offset = int(update.get("update_id", 0)) + 1
-                message = update.get("message") or update.get("edited_message")
+                message = update.get("message")
                 if message:
                     try:
                         handle_bot_command(message)
@@ -731,6 +727,10 @@ def bot_updates_loop() -> None:
             time.sleep(5)
 
 
+# --------------------------------------------------------------------------
+# Monitor loop
+# --------------------------------------------------------------------------
+
 def monitor_loop() -> None:
     conn = db_connect()
     log.info("X monitor worker started")
@@ -738,13 +738,16 @@ def monitor_loop() -> None:
         try:
             accounts, interval = get_monitoring_config()
             send_text(
-                "â X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
-                f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
-                f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n\n"
-                "Ð£Ð¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ðµ: /help"
+                "✅ X-мониторинг запущен.\n"
+                f"Аккаунтов: {len(accounts)}\n"
+                f"Интервал: {interval // 60} мин.\n\n"
+                "Управление: /help"
             )
         except Exception as exc:
             log.warning("Could not send startup message: %s", exc)
+
+    # Consecutive failed cycles per account, to avoid log/chat spam.
+    failures: dict[str, int] = {}
 
     while True:
         cycle_started = time.time()
@@ -757,6 +760,11 @@ def monitor_loop() -> None:
         for handle in accounts:
             try:
                 new_posts = get_new_posts(conn, handle)
+                if failures.pop(handle, 0) >= FAILURE_ALERT_THRESHOLD:
+                    try:
+                        send_admin_message(f"✅ @{handle}: доступ к FxTwitter восстановлен.")
+                    except Exception:
+                        log.warning("Could not send recovery message for @%s", handle)
                 if new_posts:
                     log.info("@%s: found %d new post(s)", handle, len(new_posts))
                 for post in new_posts:
@@ -768,7 +776,22 @@ def monitor_loop() -> None:
                     except Exception:
                         # Do not mark as seen: the next cycle can retry it.
                         log.exception("Failed to forward post %s from @%s", post_id, handle)
+            except requests.HTTPError as exc:
+                # API-side errors (404/5xx): one short line instead of a traceback.
+                count = failures.get(handle, 0) + 1
+                failures[handle] = count
+                log.error("Could not check @%s (%d in a row): %s", handle, count, exc)
+                if count == FAILURE_ALERT_THRESHOLD:
+                    try:
+                        send_admin_message(
+                            f"⚠️ @{handle}: FxTwitter не отвечает уже {count} проверок подряд "
+                            f"(последняя ошибка: {exc.response.status_code if exc.response is not None else '?'}). "
+                            "Бот продолжит пробовать."
+                        )
+                    except Exception:
+                        log.warning("Could not send failure alert for @%s", handle)
             except Exception:
+                failures[handle] = failures.get(handle, 0) + 1
                 log.exception("Could not check @%s", handle)
 
         # Check settings every 5 seconds so /interval changes take effect
@@ -791,7 +814,7 @@ def monitor_loop() -> None:
 def main() -> None:
     log.info("FxTwitter Telegram Monitor v%s starting", APP_VERSION)
     if not BOT_TOKEN or not CHAT_ID:
-        raise SystemExit("ÐÐ°Ð¿Ð¾Ð»Ð½Ð¸ BOT_TOKEN Ð¸ CHAT_ID Ð² Ð¿ÐµÑÐµÐ¼ÐµÐ½Ð½ÑÑ Ð¾ÐºÑÑÐ¶ÐµÐ½Ð¸Ñ Bothost.")
+        raise SystemExit("Заполни BOT_TOKEN и CHAT_ID в переменных окружения Bothost.")
     if INITIAL_CHECK_INTERVAL < 60:
         log.warning("Initial interval is below 60 seconds; using a minimum of 60 seconds.")
 
@@ -805,5 +828,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
 
 
