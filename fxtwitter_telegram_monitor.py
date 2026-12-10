@@ -6,7 +6,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from io import BytesIO
@@ -23,8 +25,8 @@ load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHAT_ID = os.getenv("CHAT_ID", "").strip()
-ACCOUNTS = [x.strip().lstrip("@") for x in os.getenv("ACCOUNTS", "").split(",") if x.strip()]
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "600"))  # 10 minutes
+INITIAL_ACCOUNTS = [x.strip().lstrip("@").lower() for x in os.getenv("ACCOUNTS", "").split(",") if x.strip()]
+INITIAL_CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "900"))  # 15 minutes by default
 FETCH_COUNT = 100  # FxTwitter API v2 maximum page size
 MAX_PAGES_PER_CHECK = 5
 WITH_REPLIES = os.getenv("WITH_REPLIES", "false").lower() in {"1", "true", "yes", "on"}
@@ -66,7 +68,8 @@ class DownloadedMedia:
 
 
 def db_connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute(
         """CREATE TABLE IF NOT EXISTS account_state (
                handle TEXT PRIMARY KEY,
@@ -80,8 +83,95 @@ def db_connect() -> sqlite3.Connection:
                PRIMARY KEY (handle, post_id)
            )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS monitored_accounts (
+               handle TEXT PRIMARY KEY,
+               active INTEGER NOT NULL DEFAULT 1
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS bot_settings (
+               key TEXT PRIMARY KEY,
+               value TEXT NOT NULL
+           )"""
+    )
+
+    # Import .env defaults only once. Later changes made through Telegram stay
+    # in SQLite and are not overwritten on restart.
+    bootstrapped = conn.execute(
+        "SELECT value FROM bot_settings WHERE key = 'bootstrapped'"
+    ).fetchone()
+    if not bootstrapped:
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_settings(key, value) VALUES('check_interval', ?)",
+            (str(max(60, INITIAL_CHECK_INTERVAL)),),
+        )
+        for handle in INITIAL_ACCOUNTS:
+            conn.execute(
+                "INSERT OR IGNORE INTO monitored_accounts(handle, active) VALUES(?, 1)",
+                (handle,),
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO bot_settings(key, value) VALUES('bootstrapped', '1')"
+        )
     conn.commit()
     return conn
+
+
+def get_monitoring_config() -> tuple[list[str], int]:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        rows = conn.execute(
+            "SELECT handle FROM monitored_accounts WHERE active = 1 ORDER BY handle COLLATE NOCASE"
+        ).fetchall()
+        interval_row = conn.execute(
+            "SELECT value FROM bot_settings WHERE key = 'check_interval'"
+        ).fetchone()
+    handles = [row[0] for row in rows]
+    interval = int(interval_row[0]) if interval_row else max(60, INITIAL_CHECK_INTERVAL)
+    return handles, max(60, interval)
+
+
+def add_account(handle: str) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        existing = conn.execute(
+            "SELECT active FROM monitored_accounts WHERE handle = ? COLLATE NOCASE", (handle,)
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO monitored_accounts(handle, active) VALUES(?, 1) "
+            "ON CONFLICT(handle) DO UPDATE SET active = 1",
+            (handle,),
+        )
+        # A newly added (or re-added) account starts with a baseline, so old
+        # posts are not dumped into Telegram.
+        conn.execute(
+            "INSERT INTO account_state(handle, initialized) VALUES(?, 0) "
+            "ON CONFLICT(handle) DO UPDATE SET initialized = 0",
+            (handle,),
+        )
+        conn.commit()
+    return not existing or not bool(existing[0])
+
+
+def remove_account(handle: str) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        row = conn.execute(
+            "SELECT active FROM monitored_accounts WHERE handle = ? COLLATE NOCASE", (handle,)
+        ).fetchone()
+        if not row or not row[0]:
+            return False
+        conn.execute("UPDATE monitored_accounts SET active = 0 WHERE handle = ? COLLATE NOCASE", (handle,))
+        conn.commit()
+    return True
+
+
+def set_check_interval(seconds: int) -> None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute(
+            "INSERT INTO bot_settings(key, value) VALUES('check_interval', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (str(seconds),),
+        )
+        conn.commit()
 
 
 def is_initialized(conn: sqlite3.Connection, handle: str) -> bool:
@@ -190,7 +280,7 @@ def get_new_posts(conn: sqlite3.Connection, handle: str) -> list[dict[str, Any]]
         for post in baseline:
             mark_seen(conn, handle, str(post["id"]))
         set_initialized(conn, handle)
-        log.info("@%s: first run — saved %d recent posts as baseline; no old posts sent", handle, len(baseline))
+        log.info("@%s: first run â saved %d recent posts as baseline; no old posts sent", handle, len(baseline))
         return []
 
     found: list[dict[str, Any]] = []
@@ -351,24 +441,27 @@ def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | Non
     return payload.get("result")
 
 
-def post_caption(status: dict[str, Any], fallback_handle: str) -> str:
-    author = status.get("author") or {}
-    name = author.get("name") or f"@{fallback_handle}"
-    screen_name = author.get("screen_name") or fallback_handle
+def clean_news_text(status: dict[str, Any]) -> str:
+    """Return only the news text, without author labels, source credits or X links."""
     text = str(status.get("text") or "").strip()
-    post_url = status.get("url") or f"https://x.com/{screen_name}/status/{status.get('id', '')}"
-
-    caption = f"{name} (@{screen_name})\n\n{text}\n\n{post_url}".strip()
-    # Telegram captions have a 1024-character limit.
-    if len(caption) > 1000:
-        caption = caption[:990].rstrip() + "…\n" + post_url
-    return caption
+    # Remove standalone source/credit lines and common parenthesized credits.
+    text = re.sub(
+        r"(?im)^\s*[\[(]?\s*(?:source|via|credit)\s*:\s*.*?[\)\]]?\s*$",
+        "",
+        text,
+    )
+    text = re.sub(r"(?i)\s*[\[(]\s*(?:source|via|credit)\s*:\s*[^)\]]*[)\]]", "", text)
+    # Remove X/Twitter post links if they were included in the post text.
+    text = re.sub(r"https?://(?:www\.)?(?:x\.com|twitter\.com)/\S+", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
 
 
 def send_text(text: str) -> None:
     if len(text) > 4000:
-        text = text[:3980].rstrip() + "…"
-    telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "false"})
+        text = text[:3980].rstrip() + "â¦"
+    telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"})
 
 
 def send_one_media(media: DownloadedMedia, caption: str) -> None:
@@ -382,7 +475,7 @@ def send_one_media(media: DownloadedMedia, caption: str) -> None:
 
 
 def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
-    # Telegram albums accept 2–10 items. X posts normally have fewer than 10.
+    # Telegram albums accept 2â10 items. X posts normally have fewer than 10.
     for start in range(0, len(media_items), 10):
         chunk = media_items[start : start + 10]
         if len(chunk) == 1:
@@ -413,7 +506,8 @@ def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
 
 
 def forward_post(status: dict[str, Any], handle: str) -> None:
-    caption = post_caption(status, handle)
+    # Deliberately do not include the X account name or permalink in Telegram.
+    caption = clean_news_text(status)
     descriptors = extract_media_descriptors(status)
     downloaded: list[DownloadedMedia] = []
 
@@ -423,44 +517,197 @@ def forward_post(status: dict[str, Any], handle: str) -> None:
             downloaded.append(item)
 
     if not downloaded:
-        send_text(caption)
+        if caption:
+            send_text(caption)
+        else:
+            log.info("Post %s from @%s has no text or downloadable media; skipped", status.get("id"), handle)
         return
+
+    # Telegram media captions are limited to 1024 characters. Preserve longer
+    # news text by sending it as a separate message before the media album.
+    media_caption = caption
+    if len(media_caption) > 1000:
+        send_text(media_caption)
+        media_caption = ""
 
     try:
         if len(downloaded) == 1:
-            send_one_media(downloaded[0], caption)
+            send_one_media(downloaded[0], media_caption)
         else:
-            send_media_group(downloaded, caption)
+            send_media_group(downloaded, media_caption)
     except Exception as exc:
-        # Still deliver the post URL/text even if a media upload fails.
+        # If Telegram rejects the media, still send the cleaned news text only.
         log.exception("Media upload failed for X post %s: %s", status.get("id"), exc)
-        send_text(caption + "\n\n[Не удалось приложить медиа; открой пост по ссылке выше.] ")
+        if caption:
+            send_text(caption)
 
 
-def main() -> None:
-    if not BOT_TOKEN or not CHAT_ID or not ACCOUNTS:
-        raise SystemExit(
-            "Заполни BOT_TOKEN, CHAT_ID и ACCOUNTS в .env. "
-            "Шаблон находится в .env.example."
+def send_admin_message(text: str) -> None:
+    send_text(text)
+
+
+def parse_interval_argument(value: str) -> int:
+    """Parse /interval value. A bare number means minutes; suffixes s/m/h work too."""
+    match = re.fullmatch(r"\s*(\d+)\s*(s|sec|m|min|h|hour|hours)?\s*", value.lower())
+    if not match:
+        raise ValueError("Ð£ÐºÐ°Ð¶Ð¸ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» ÑÐ¸ÑÐ»Ð¾Ð¼ Ð¼Ð¸Ð½ÑÑ, Ð½Ð°Ð¿ÑÐ¸Ð¼ÐµÑ /interval 15")
+    amount = int(match.group(1))
+    unit = match.group(2) or "m"
+    multiplier = 1 if unit in {"s", "sec"} else 60 if unit in {"m", "min"} else 3600
+    seconds = amount * multiplier
+    if seconds < 60:
+        raise ValueError("ÐÐ¸Ð½Ð¸Ð¼Ð°Ð»ÑÐ½ÑÐ¹ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» â 1 Ð¼Ð¸Ð½ÑÑÐ°")
+    if seconds > 86400:
+        raise ValueError("ÐÐ°ÐºÑÐ¸Ð¼Ð°Ð»ÑÐ½ÑÐ¹ Ð¸Ð½ÑÐµÑÐ²Ð°Ð» â 24 ÑÐ°ÑÐ°")
+    return seconds
+
+
+def handle_bot_command(message: dict[str, Any]) -> None:
+    chat = message.get("chat") or {}
+    incoming_chat_id = str(chat.get("id", ""))
+    # Only the configured destination/admin chat can control this monitor.
+    if incoming_chat_id != CHAT_ID:
+        log.warning("Ignoring bot command from unauthorized chat %s", incoming_chat_id)
+        return
+
+    raw_text = str(message.get("text") or "").strip()
+    if not raw_text.startswith("/"):
+        return
+    parts = raw_text.split(maxsplit=1)
+    command = parts[0].split("@", 1)[0].lower()
+    argument = parts[1].strip() if len(parts) > 1 else ""
+
+    if command in {"/start", "/help"}:
+        send_admin_message(
+            "ÐÐ¾Ð¼Ð°Ð½Ð´Ñ ÑÐ¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ñ X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð¾Ð¼:\n\n"
+            "/add USERNAME â Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ X\n"
+            "/remove USERNAME â ÑÐ±ÑÐ°ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ\n"
+            "/list â Ð¿Ð¾ÐºÐ°Ð·Ð°ÑÑ Ð°ÐºÐºÐ°ÑÐ½ÑÑ\n"
+            "/interval 15 â Ð¿ÑÐ¾Ð²ÐµÑÑÑÑ ÐºÐ°Ð¶Ð´ÑÐµ 15 Ð¼Ð¸Ð½ÑÑ\n"
+            "/interval 30m Ð¸Ð»Ð¸ /interval 1h â Ð´ÑÑÐ³Ð¸Ðµ Ð¸Ð½ÑÐµÑÐ²Ð°Ð»Ñ\n"
+            "/status â ÑÐ¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°\n"
+            "/help â ÑÑÐ° ÑÐ¿ÑÐ°Ð²ÐºÐ°\n\n"
+            "ÐÐ¾Ð²ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ ÑÐ½Ð°ÑÐ°Ð»Ð° ÑÐ¾ÑÑÐ°Ð½ÑÑÑ Ð¿Ð¾ÑÐ»ÐµÐ´Ð½Ð¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð¿Ð¾ÑÑÑ Ð½Ðµ Ð¿ÐµÑÐµÑÑÐ»Ð°ÑÑÑÑ."
         )
-    if CHECK_INTERVAL < 60:
-        log.warning("Check interval is below 60 seconds; be considerate with polling frequency.")
+        return
 
+    if command == "/add":
+        handle = argument.strip().lstrip("@").split()[0].lower() if argument else ""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+            send_admin_message("Ð¤Ð¾ÑÐ¼Ð°Ñ: /add USERNAME\nÐÐ°Ð¿ÑÐ¸Ð¼ÐµÑ: /add PopCrave")
+            return
+        added = add_account(handle)
+        if added:
+            send_admin_message(
+                f"â ÐÐ¾Ð±Ð°Ð²Ð»ÐµÐ½ Ð°ÐºÐºÐ°ÑÐ½Ñ @{handle}. ÐÐ° ÑÐ»ÐµÐ´ÑÑÑÐµÐ¹ Ð¿ÑÐ¾Ð²ÐµÑÐºÐµ ÑÐ¾ÑÑÐ°Ð½Ñ ÐµÐ³Ð¾ ÑÐµÐºÑÑÐ¸Ðµ Ð¿Ð¾ÑÑÑ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¾ÑÐ¿ÑÐ°Ð²Ð»ÑÑÑÑÑ Ð½Ðµ Ð±ÑÐ´ÑÑ."
+            )
+        else:
+            send_admin_message(f"â¹ï¸ @{handle} ÑÐ¶Ðµ Ð±ÑÐ» Ð² ÑÐ¿Ð¸ÑÐºÐµ. ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð²ÐºÐ»ÑÑÑÐ½.")
+        return
+
+    if command == "/remove":
+        handle = argument.strip().lstrip("@").split()[0].lower() if argument else ""
+        if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+            send_admin_message("Ð¤Ð¾ÑÐ¼Ð°Ñ: /remove USERNAME\nÐÐ°Ð¿ÑÐ¸Ð¼ÐµÑ: /remove PopCrave")
+            return
+        if remove_account(handle):
+            send_admin_message(f"ð @{handle} ÑÐ´Ð°Ð»ÑÐ½ Ð¸Ð· Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð³Ð¾ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°.")
+        else:
+            send_admin_message(f"ÐÐºÐºÐ°ÑÐ½Ñ @{handle} Ð½Ðµ Ð½Ð°Ð¹Ð´ÐµÐ½ Ð² Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð¼ ÑÐ¿Ð¸ÑÐºÐµ.")
+        return
+
+    if command == "/list":
+        accounts, interval = get_monitoring_config()
+        if not accounts:
+            send_admin_message(f"Ð¡Ð¿Ð¸ÑÐ¾Ðº Ð°ÐºÐºÐ°ÑÐ½ÑÐ¾Ð² Ð¿ÑÑÑ.\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\nÐÐ¾Ð±Ð°Ð²Ñ Ð°ÐºÐºÐ°ÑÐ½Ñ ÐºÐ¾Ð¼Ð°Ð½Ð´Ð¾Ð¹ /add USERNAME")
+        else:
+            lines = [f"â¢ @{name}" for name in accounts]
+            send_admin_message(
+                "ð¡ ÐÐºÑÐ¸Ð²Ð½ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ:\n" + "\n".join(lines) + f"\n\nÐÑÐµÐ³Ð¾: {len(accounts)}\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½."
+            )
+        return
+
+    if command == "/interval":
+        try:
+            seconds = parse_interval_argument(argument)
+        except ValueError as exc:
+            send_admin_message(f"â {exc}\nÐÑÐ¸Ð¼ÐµÑ: /interval 15")
+            return
+        set_check_interval(seconds)
+        if seconds % 3600 == 0:
+            display = f"{seconds // 3600} Ñ."
+        elif seconds % 60 == 0:
+            display = f"{seconds // 60} Ð¼Ð¸Ð½."
+        else:
+            display = f"{seconds} ÑÐµÐº."
+        send_admin_message(f"â ÐÐ½ÑÐµÑÐ²Ð°Ð» Ð¿ÑÐ¾Ð²ÐµÑÐºÐ¸ Ð¸Ð·Ð¼ÐµÐ½ÑÐ½: {display}. ÐÐ°ÑÑÑÐ¾Ð¹ÐºÐ° ÑÐ¾ÑÑÐ°Ð½ÐµÐ½Ð° Ð¸ Ð¿ÐµÑÐµÐ¶Ð¸Ð²ÑÑ Ð¿ÐµÑÐµÐ·Ð°Ð¿ÑÑÐº.")
+        return
+
+    if command == "/status":
+        accounts, interval = get_monitoring_config()
+        send_admin_message(
+            "ð¢ ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
+            f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
+            f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n"
+            "Ð¤Ð¾ÑÐ¼Ð°Ñ ÑÐ²ÐµÐ´Ð¾Ð¼Ð»ÐµÐ½Ð¸Ð¹: ÑÐ¾Ð»ÑÐºÐ¾ ÑÐµÐºÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¸ Ð¼ÐµÐ´Ð¸Ð°, Ð±ÐµÐ· Ð¸Ð¼ÐµÐ½Ð¸ X-Ð°ÐºÐºÐ°ÑÐ½ÑÐ° Ð¸ ÑÑÑÐ»ÐºÐ¸ Ð½Ð° Ð¿Ð¾ÑÑ."
+        )
+        return
+
+    send_admin_message("ÐÐµÐ¸Ð·Ð²ÐµÑÑÐ½Ð°Ñ ÐºÐ¾Ð¼Ð°Ð½Ð´Ð°. ÐÐ°Ð¿Ð¸ÑÐ¸ /help Ð´Ð»Ñ ÑÐ¿Ð¸ÑÐºÐ° ÐºÐ¾Ð¼Ð°Ð½Ð´.")
+
+
+def bot_updates_loop() -> None:
+    """Long-poll Telegram for management commands."""
+    offset: int | None = None
+    url = f"{TG_BASE}/getUpdates"
+    log.info("Telegram command listener started")
+    while True:
+        try:
+            params: dict[str, Any] = {"timeout": 20, "allowed_updates": json.dumps(["message"])}
+            if offset is not None:
+                params["offset"] = offset
+            response = requests.get(url, params=params, timeout=(10, 30))
+            response.raise_for_status()
+            payload = response.json()
+            if not payload.get("ok"):
+                raise RuntimeError(f"Telegram getUpdates failed: {payload}")
+            for update in payload.get("result") or []:
+                offset = int(update.get("update_id", 0)) + 1
+                message = update.get("message") or update.get("edited_message")
+                if message:
+                    try:
+                        handle_bot_command(message)
+                    except Exception:
+                        log.exception("Could not process Telegram command")
+        except Exception:
+            log.exception("Telegram command polling failed; retrying in 5 seconds")
+            time.sleep(5)
+
+
+def monitor_loop() -> None:
     conn = db_connect()
-    log.info("Monitoring %d X account(s), every %d seconds", len(ACCOUNTS), CHECK_INTERVAL)
+    log.info("X monitor worker started")
     if SEND_STARTUP_MESSAGE:
         try:
+            accounts, interval = get_monitoring_config()
             send_text(
-                "✅ X-мониторинг запущен.\n"
-                f"Аккаунтов: {len(ACCOUNTS)}\n"
-                f"Интервал: {CHECK_INTERVAL // 60} мин."
+                "â X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
+                f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
+                f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n\n"
+                "Ð£Ð¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ðµ: /help"
             )
         except Exception as exc:
             log.warning("Could not send startup message: %s", exc)
 
     while True:
         cycle_started = time.time()
-        for handle in ACCOUNTS:
+        try:
+            accounts, interval = get_monitoring_config()
+        except Exception:
+            log.exception("Could not read monitoring settings")
+            accounts, interval = [], INITIAL_CHECK_INTERVAL
+
+        for handle in accounts:
             try:
                 new_posts = get_new_posts(conn, handle)
                 if new_posts:
@@ -470,16 +717,44 @@ def main() -> None:
                     try:
                         forward_post(post, handle)
                         mark_seen(conn, handle, post_id)
-                        log.info("Forwarded @%s / %s", handle, post_id)
+                        log.info("Forwarded post %s from @%s", post_id, handle)
                     except Exception:
                         # Do not mark as seen: the next cycle can retry it.
-                        log.exception("Failed to forward @%s / %s", handle, post_id)
+                        log.exception("Failed to forward post %s from @%s", post_id, handle)
             except Exception:
                 log.exception("Could not check @%s", handle)
 
-        elapsed = time.time() - cycle_started
-        time.sleep(max(5, CHECK_INTERVAL - elapsed))
+        # Check settings every 5 seconds so /interval changes take effect
+        # promptly rather than waiting for the old full interval.
+        while True:
+            try:
+                current_accounts, current_interval = get_monitoring_config()
+            except Exception:
+                current_accounts, current_interval = accounts, interval
+            # Apply additions/removals promptly instead of waiting for the old
+            # polling interval to expire.
+            if current_accounts != accounts:
+                break
+            remaining = current_interval - (time.time() - cycle_started)
+            if remaining <= 0:
+                break
+            time.sleep(min(5, remaining))
+
+
+def main() -> None:
+    if not BOT_TOKEN or not CHAT_ID:
+        raise SystemExit("ÐÐ°Ð¿Ð¾Ð»Ð½Ð¸ BOT_TOKEN Ð¸ CHAT_ID Ð² Ð¿ÐµÑÐµÐ¼ÐµÐ½Ð½ÑÑ Ð¾ÐºÑÑÐ¶ÐµÐ½Ð¸Ñ Bothost.")
+    if INITIAL_CHECK_INTERVAL < 60:
+        log.warning("Initial interval is below 60 seconds; using a minimum of 60 seconds.")
+
+    # Create/migrate persistent SQLite settings before either worker starts.
+    conn = db_connect()
+    conn.close()
+    monitor_thread = threading.Thread(target=monitor_loop, name="x-monitor", daemon=True)
+    monitor_thread.start()
+    bot_updates_loop()
 
 
 if __name__ == "__main__":
     main()
+
