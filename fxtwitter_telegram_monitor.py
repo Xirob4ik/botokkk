@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """Poll public X profiles through FxTwitter and forward new posts to Telegram."""
 
 from __future__ import annotations
@@ -433,7 +434,18 @@ def download_media(kind: str, urls: list[str], index: int) -> DownloadedMedia | 
 
 def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | None = None) -> Any:
     url = f"{TG_BASE}/{method}"
-    response = requests.post(url, data=data, files=files, timeout=(20, 120))
+    if files is None:
+        # Send text-only Bot API requests as JSON. This makes UTF-8 handling
+        # explicit and avoids form-encoding issues in some hosting proxies.
+        response = requests.post(url, json=data, timeout=(20, 120))
+    else:
+        # For multipart requests, encode all textual fields as UTF-8 bytes.
+        # Binary uploads remain unchanged.
+        multipart: dict[str, Any] = {
+            key: (None, str(value).encode("utf-8")) for key, value in data.items()
+        }
+        multipart.update(files)
+        response = requests.post(url, files=multipart, timeout=(20, 120))
     response.raise_for_status()
     payload = response.json()
     if not payload.get("ok"):
