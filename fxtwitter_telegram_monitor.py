@@ -21,7 +21,7 @@ import requests
 from dotenv import load_dotenv
 
 
-APP_VERSION = "2.3"
+APP_VERSION = "2.5"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -38,6 +38,8 @@ SEND_STARTUP_MESSAGE = os.getenv("SEND_STARTUP_MESSAGE", "true").lower() in {"1"
 DB_PATH = BASE_DIR / "fxtwitter_monitor.sqlite3"
 FETCH_RETRIES = 3
 FETCH_RETRY_DELAY = 2.0
+# Pause between accounts so FxTwitter is not hit with a burst of requests.
+ACCOUNT_DELAY = float(os.getenv("ACCOUNT_DELAY", "3"))
 # After this many failed cycles in a row for one account, tell the admin once.
 FAILURE_ALERT_THRESHOLD = 6
 
@@ -49,11 +51,19 @@ MAX_PHOTO_BYTES = 9_000_000
 FX_BASE = "https://api.fxtwitter.com"
 TG_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+class RedactingFormatter(logging.Formatter):
+    """Never let the bot token appear in logs (Telegram URLs contain it)."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        return text.replace(BOT_TOKEN, "***") if BOT_TOKEN else text
+
+
+_log_handler = logging.StreamHandler()
+_log_handler.setFormatter(
+    RedactingFormatter("%(asctime)s | %(levelname)s | %(message)s", "%Y-%m-%d %H:%M:%S")
 )
+logging.basicConfig(level=logging.INFO, handlers=[_log_handler])
 log = logging.getLogger("x-monitor")
 
 session = requests.Session()
@@ -63,6 +73,24 @@ session.headers.update(
         "Accept": "application/json",
     }
 )
+
+tg_session = requests.Session()
+
+
+def tg_request(http_method: str, url: str, **kwargs: Any) -> requests.Response:
+    """Telegram request that retries on dropped connections (e.g. TLS reset)."""
+    attempts = 3
+    last_exc: requests.ConnectionError | None = None
+    for attempt in range(1, attempts + 1):
+        try:
+            return tg_session.request(http_method, url, **kwargs)
+        except requests.ConnectionError as exc:
+            last_exc = exc
+            if attempt < attempts:
+                log.warning("Telegram connection dropped (attempt %d/%d): %s", attempt, attempts, exc)
+                time.sleep(attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 @dataclass
@@ -97,6 +125,12 @@ def db_connect() -> sqlite3.Connection:
         """CREATE TABLE IF NOT EXISTS monitored_accounts (
                handle TEXT PRIMARY KEY,
                active INTEGER NOT NULL DEFAULT 1
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS user_ids (
+               handle TEXT PRIMARY KEY,
+               user_id TEXT NOT NULL
            )"""
     )
     conn.execute(
@@ -228,8 +262,59 @@ def parse_statuses(data: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
-    encoded_handle = quote(handle, safe="")
+def get_cached_user_id(handle: str) -> str | None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        row = conn.execute("SELECT user_id FROM user_ids WHERE handle = ?", (handle,)).fetchone()
+    return row[0] if row else None
+
+
+def save_user_id(handle: str, user_id: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute(
+            "INSERT INTO user_ids(handle, user_id) VALUES(?, ?) "
+            "ON CONFLICT(handle) DO UPDATE SET user_id = excluded.user_id",
+            (handle, user_id),
+        )
+        conn.commit()
+
+
+def remember_user_id(handle: str, payload: dict[str, Any]) -> None:
+    """Learn the numeric user id for free from any successful timeline response."""
+    try:
+        for post in parse_statuses(payload):
+            author = post.get("author") or {}
+            if str(author.get("screen_name", "")).lower() == handle.lower() and author.get("id"):
+                user_id = str(author["id"])
+                if user_id != get_cached_user_id(handle):
+                    save_user_id(handle, user_id)
+                return
+    except sqlite3.Error as exc:
+        log.warning("Could not cache user id for @%s: %s", handle, exc)
+
+
+def resolve_user_id(handle: str) -> str | None:
+    """Ask FxTwitter for the profile to get the numeric id (fallback only)."""
+    url = f"{FX_BASE}/2/profile/{quote(handle, safe='')}"
+    try:
+        response = session.get(url, timeout=(15, 45))
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        log.warning("Could not resolve numeric id for @%s: %s", handle, exc)
+        return None
+    for key in ("user", "profile", "result"):
+        obj = payload.get(key)
+        if isinstance(obj, dict) and obj.get("id"):
+            user_id = str(obj["id"])
+            save_user_id(handle, user_id)
+            return user_id
+    log.warning("Profile response for @%s has no recognizable user id", handle)
+    return None
+
+
+def _request_timeline(path_handle: str, label: str, cursor: str | None, retries: int) -> dict[str, Any]:
+    """One timeline request with retries. path_handle is 'name' or 'id:<number>'."""
+    encoded_handle = quote(path_handle, safe=":")
     url = f"{FX_BASE}/2/profile/{encoded_handle}/statuses"
     params: dict[str, Any] = {"count": FETCH_COUNT}
     if cursor:
@@ -239,19 +324,20 @@ def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
 
     retry_codes = {404, 429, 500, 502, 503, 504}
     last_error: Exception | None = None
-    for attempt in range(1, FETCH_RETRIES + 1):
+    for attempt in range(1, retries + 1):
         try:
             response = session.get(url, params=params, timeout=(15, 45))
             if response.status_code == 204:
                 return {"code": 204, "results": []}
             # FxTwitter sometimes returns transient 404/5xx for busy accounts.
-            if response.status_code in retry_codes and attempt < FETCH_RETRIES:
+            if response.status_code in retry_codes and attempt < retries:
                 log.warning(
-                    "FxTwitter temporary %s for @%s (attempt %d/%d)",
+                    "FxTwitter temporary %s for @%s via %s (attempt %d/%d)",
                     response.status_code,
-                    handle,
+                    label,
+                    path_handle,
                     attempt,
-                    FETCH_RETRIES,
+                    retries,
                 )
                 time.sleep(FETCH_RETRY_DELAY * attempt)
                 continue
@@ -259,13 +345,14 @@ def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
             payload = response.json()
             api_code = payload.get("code", response.status_code)
             if api_code != 200:
-                if api_code in retry_codes and attempt < FETCH_RETRIES:
+                if api_code in retry_codes and attempt < retries:
                     log.warning(
-                        "FxTwitter api code=%s for @%s (attempt %d/%d)",
+                        "FxTwitter api code=%s for @%s via %s (attempt %d/%d)",
                         api_code,
-                        handle,
+                        label,
+                        path_handle,
                         attempt,
-                        FETCH_RETRIES,
+                        retries,
                     )
                     time.sleep(FETCH_RETRY_DELAY * attempt)
                     continue
@@ -273,18 +360,38 @@ def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
             return payload
         except (requests.RequestException, ValueError, RuntimeError) as exc:
             last_error = exc
-            if attempt < FETCH_RETRIES:
+            if attempt < retries:
                 log.warning(
-                    "FxTwitter request failed for @%s (attempt %d/%d): %s",
-                    handle,
+                    "FxTwitter request failed for @%s via %s (attempt %d/%d): %s",
+                    label,
+                    path_handle,
                     attempt,
-                    FETCH_RETRIES,
+                    retries,
                     exc,
                 )
                 time.sleep(FETCH_RETRY_DELAY * attempt)
                 continue
             raise
-    raise RuntimeError(f"FxTwitter failed for @{handle} after {FETCH_RETRIES} attempts: {last_error}")
+    raise RuntimeError(f"FxTwitter failed for @{label} after {retries} attempts: {last_error}")
+
+
+def fetch_page(handle: str, cursor: str | None = None) -> dict[str, Any]:
+    """Fetch a timeline page by username; if that fails, retry by numeric user id."""
+    try:
+        payload = _request_timeline(handle, handle, cursor, FETCH_RETRIES)
+    except (requests.RequestException, ValueError, RuntimeError) as primary_exc:
+        user_id = get_cached_user_id(handle) or resolve_user_id(handle)
+        if not user_id:
+            raise
+        log.warning("@%s: request by name failed (%s); trying id:%s", handle, primary_exc, user_id)
+        try:
+            payload = _request_timeline(f"id:{user_id}", handle, cursor, 2)
+        except (requests.RequestException, ValueError, RuntimeError) as fallback_exc:
+            log.warning("@%s: fallback by id also failed: %s", handle, fallback_exc)
+            raise primary_exc
+        log.info("@%s: timeline loaded via id:%s fallback", handle, user_id)
+    remember_user_id(handle, payload)
+    return payload
 
 
 def get_new_posts(conn: sqlite3.Connection, handle: str) -> list[dict[str, Any]]:
@@ -453,7 +560,7 @@ def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | Non
     url = f"{TG_BASE}/{method}"
     if files is None:
         # Text-only Bot API requests go out as JSON, which is always UTF-8.
-        response = requests.post(url, json=data, timeout=(20, 120))
+        response = tg_request("POST", url, json=data, timeout=(20, 120))
     else:
         # For multipart requests, encode all textual fields as UTF-8 bytes.
         # Binary uploads remain unchanged.
@@ -461,7 +568,7 @@ def telegram_call(method: str, data: dict[str, Any], files: dict[str, Any] | Non
             key: (None, str(value).encode("utf-8")) for key, value in data.items()
         }
         multipart.update(files)
-        response = requests.post(url, files=multipart, timeout=(20, 120))
+        response = tg_request("POST", url, files=multipart, timeout=(20, 120))
     response.raise_for_status()
     payload = response.json()
     if not payload.get("ok"):
@@ -709,7 +816,7 @@ def bot_updates_loop() -> None:
             params: dict[str, Any] = {"timeout": 20, "allowed_updates": json.dumps(["message"])}
             if offset is not None:
                 params["offset"] = offset
-            response = requests.get(url, params=params, timeout=(10, 30))
+            response = tg_request("GET", url, params=params, timeout=(10, 30))
             response.raise_for_status()
             payload = response.json()
             if not payload.get("ok"):
@@ -722,6 +829,9 @@ def bot_updates_loop() -> None:
                         handle_bot_command(message)
                     except Exception:
                         log.exception("Could not process Telegram command")
+        except requests.RequestException as exc:
+            log.warning("Telegram polling network error: %s; retrying in 5 seconds", exc)
+            time.sleep(5)
         except Exception:
             log.exception("Telegram command polling failed; retrying in 5 seconds")
             time.sleep(5)
@@ -780,7 +890,8 @@ def monitor_loop() -> None:
                 # API-side errors (404/5xx): one short line instead of a traceback.
                 count = failures.get(handle, 0) + 1
                 failures[handle] = count
-                log.error("Could not check @%s (%d in a row): %s", handle, count, exc)
+                log_fn = log.error if count >= FAILURE_ALERT_THRESHOLD else log.warning
+                log_fn("Could not check @%s (%d in a row): %s", handle, count, exc)
                 if count == FAILURE_ALERT_THRESHOLD:
                     try:
                         send_admin_message(
@@ -793,6 +904,7 @@ def monitor_loop() -> None:
             except Exception:
                 failures[handle] = failures.get(handle, 0) + 1
                 log.exception("Could not check @%s", handle)
+            time.sleep(ACCOUNT_DELAY)
 
         # Check settings every 5 seconds so /interval changes take effect
         # promptly rather than waiting for the old full interval.
