@@ -21,7 +21,7 @@ import requests
 from dotenv import load_dotenv
 
 
-APP_VERSION = "2.5"
+APP_VERSION = "2.6"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -40,6 +40,12 @@ FETCH_RETRIES = 3
 FETCH_RETRY_DELAY = 2.0
 # Pause between accounts so FxTwitter is not hit with a burst of requests.
 ACCOUNT_DELAY = float(os.getenv("ACCOUNT_DELAY", "3"))
+# Translation: DeepL is used when DEEPL_API_KEY is set (free plan keys end with
+# ":fx"); otherwise, or if DeepL fails, Google Translate (no key needed).
+DEEPL_API_KEY = os.getenv("DEEPL_API_KEY", "").strip()
+DEFAULT_TRANSLATE_LANG = os.getenv("TRANSLATE_LANG", "ru").strip().lower() or "ru"
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+TRANSLATE_CHUNK_LIMIT = 1800
 # After this many failed cycles in a row for one account, tell the admin once.
 FAILURE_ALERT_THRESHOLD = 6
 
@@ -216,6 +222,28 @@ def set_check_interval(seconds: int) -> None:
             (str(seconds),),
         )
         conn.commit()
+
+
+def get_setting(key: str, default: str) -> str:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(key: str, value: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute(
+            "INSERT INTO bot_settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+
+
+def get_translation_settings() -> tuple[bool, str]:
+    enabled = get_setting("translate_enabled", "1") == "1"
+    lang = get_setting("translate_lang", DEFAULT_TRANSLATE_LANG)
+    return enabled, lang
 
 
 def is_initialized(conn: sqlite3.Connection, handle: str) -> bool:
@@ -593,6 +621,116 @@ def clean_news_text(status: dict[str, Any]) -> str:
     return text.strip()
 
 
+# --------------------------------------------------------------------------
+# Translation
+# --------------------------------------------------------------------------
+
+def _chunk_text(text: str, limit: int = TRANSLATE_CHUNK_LIMIT) -> list[str]:
+    """Split text on line boundaries into chunks of at most `limit` characters."""
+    chunks: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            cut = line.rfind(" ", 0, limit)
+            cut = cut if cut > 0 else limit
+            piece, line = line[:cut], line[cut:].lstrip()
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(piece)
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit and current:
+            chunks.append(current)
+            current = line
+        else:
+            current = candidate
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _deepl_target(lang: str) -> str:
+    base = lang.split("-")[0].lower()
+    return {"en": "EN-US", "pt": "PT-BR"}.get(base, base.upper())
+
+
+def _translate_deepl(text: str, target: str) -> tuple[str, str | None]:
+    host = "api-free.deepl.com" if DEEPL_API_KEY.endswith(":fx") else "api.deepl.com"
+    response = requests.post(
+        f"https://{host}/v2/translate",
+        headers={"Authorization": f"DeepL-Auth-Key {DEEPL_API_KEY}"},
+        json={"text": [text], "target_lang": _deepl_target(target)},
+        timeout=(10, 30),
+    )
+    response.raise_for_status()
+    item = response.json()["translations"][0]
+    detected = str(item.get("detected_source_language") or "").lower() or None
+    return item["text"], detected
+
+
+def _translate_google(text: str, target: str) -> tuple[str, str | None]:
+    response = requests.post(
+        GOOGLE_TRANSLATE_URL,
+        params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t"},
+        data={"q": text},
+        timeout=(10, 30),
+    )
+    response.raise_for_status()
+    data = response.json()
+    translated = "".join(seg[0] for seg in data[0] if seg and seg[0])
+    detected = data[2].lower() if len(data) > 2 and isinstance(data[2], str) else None
+    return translated, detected
+
+
+def translate_text(text: str, target: str) -> tuple[str | None, str]:
+    """Translate text. Returns (translation, note).
+
+    translation is None when nothing should be replaced; note is the provider name
+    on success, "same_language" if the text is already in the target language,
+    or "failed" if every provider failed.
+    """
+    if not text.strip():
+        return None, "same_language"
+    providers = []
+    if DEEPL_API_KEY:
+        providers.append(("DeepL", _translate_deepl))
+    providers.append(("Google", _translate_google))
+
+    target_base = target.split("-")[0].lower()
+    for name, func in providers:
+        try:
+            parts: list[str] = []
+            for index, chunk in enumerate(_chunk_text(text)):
+                if not chunk.strip():
+                    parts.append(chunk)
+                    continue
+                translated, detected = func(chunk, target)
+                if index == 0 and detected and detected.split("-")[0] == target_base:
+                    return None, "same_language"
+                parts.append(translated)
+            result = "\n".join(parts).strip()
+            if result:
+                return result, name
+        except Exception as exc:
+            log.warning("%s translation failed: %s", name, exc)
+    return None, "failed"
+
+
+def maybe_translate(text: str) -> str:
+    """Translate if enabled; on any problem return the original text."""
+    if not text:
+        return text
+    try:
+        enabled, lang = get_translation_settings()
+        if not enabled:
+            return text
+        translated, _note = translate_text(text, lang)
+        return translated or text
+    except Exception:
+        log.exception("Translation step failed; sending original text")
+        return text
+
+
 def send_text(text: str) -> None:
     if len(text) > 4000:
         text = text[:3980].rstrip() + "…"
@@ -642,7 +780,7 @@ def send_media_group(media_items: list[DownloadedMedia], caption: str) -> None:
 
 def forward_post(status: dict[str, Any], handle: str) -> None:
     # Deliberately do not include the X account name or permalink in Telegram.
-    caption = clean_news_text(status)
+    caption = maybe_translate(clean_news_text(status))
     descriptors = extract_media_descriptors(status)
     downloaded: list[DownloadedMedia] = []
 
@@ -729,6 +867,10 @@ def handle_bot_command(message: dict[str, Any]) -> None:
             "/list — показать аккаунты\n"
             "/interval 15 — проверять каждые 15 минут\n"
             "/interval 30m или /interval 1h — другие интервалы\n"
+            "/translate on / off — включить или выключить перевод\n"
+            "/translate lang ru — язык перевода (ru, uk, en, de ...)\n"
+            "/translate test TEXT — проверить перевод\n"
+            "/translate — состояние перевода\n"
             "/status — состояние мониторинга\n"
             "/help — эта справка\n\n"
             "Новые аккаунты сначала сохраняют последние публикации как исходную историю; "
@@ -793,12 +935,59 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         send_admin_message(f"✅ Интервал проверки изменён: {display}. Настройка сохранена и переживёт перезапуск.")
         return
 
+    if command in {"/translate", "/tr"}:
+        sub_parts = argument.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else ""
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        enabled, lang = get_translation_settings()
+        provider = "DeepL (запасной — Google)" if DEEPL_API_KEY else "Google Translate"
+
+        if sub in {"on", "1", "вкл"}:
+            set_setting("translate_enabled", "1")
+            send_admin_message(f"✅ Перевод включён. Язык: {lang}. Сервис: {provider}.")
+        elif sub in {"off", "0", "выкл"}:
+            set_setting("translate_enabled", "0")
+            send_admin_message("⏸ Перевод выключен. Новости приходят на языке оригинала.")
+        elif sub == "lang":
+            code = rest.lower().replace("_", "-")
+            if not re.fullmatch(r"[a-z]{2,3}(-[a-z]{2,4})?", code):
+                send_admin_message("Формат: /translate lang ru\nПримеры: ru, uk, en, de, es, zh-CN")
+                return
+            if "-" in code:
+                base, region = code.split("-", 1)
+                code = f"{base}-{region.upper()}"
+            set_setting("translate_lang", code)
+            send_admin_message(f"✅ Язык перевода: {code}.")
+        elif sub == "test":
+            if not rest:
+                send_admin_message("Формат: /translate test TEXT\nНапример: /translate test Hello, world")
+                return
+            translated, note = translate_text(rest, lang)
+            if translated:
+                send_admin_message(f"🌐 Тест перевода ({note}, → {lang}):\n\n{translated}")
+            elif note == "same_language":
+                send_admin_message(f"ℹ️ Текст уже на языке перевода ({lang}) — переводить нечего.")
+            else:
+                send_admin_message("❌ Не удалось перевести: сервисы не ответили. Подробности в логах.")
+        elif sub in {"", "status"}:
+            state = "включён" if enabled else "выключен"
+            send_admin_message(
+                f"🌐 Перевод: {state}\nЯзык: {lang}\nСервис: {provider}\n\n"
+                "/translate on / off — вкл/выкл\n/translate lang ru — сменить язык"
+            )
+        else:
+            send_admin_message("Неизвестная подкоманда. Используй: /translate on, off, lang ru, test TEXT")
+        return
+
     if command == "/status":
         accounts, interval = get_monitoring_config()
+        enabled, lang = get_translation_settings()
+        translation = f"включён ({lang})" if enabled else "выключен"
         send_admin_message(
             "🟢 Мониторинг запущен.\n"
             f"Аккаунтов: {len(accounts)}\n"
             f"Интервал: {interval // 60} мин.\n"
+            f"Перевод: {translation}\n"
             "Формат уведомлений: только текст новости и медиа, без имени X-аккаунта и ссылки на пост."
         )
         return
