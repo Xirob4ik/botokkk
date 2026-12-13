@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
+import html
+import xml.etree.ElementTree as ET
 import os
 import re
 import sqlite3
@@ -21,7 +24,7 @@ import requests
 from dotenv import load_dotenv
 
 
-APP_VERSION = "2.3-groq"
+APP_VERSION = "3.0-groq-rss"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -30,6 +33,7 @@ CHAT_ID = os.getenv("CHAT_ID", "").strip()
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
 GROQ_MAX_COMPLETION_TOKENS = int(os.getenv("GROQ_MAX_COMPLETION_TOKENS", "220"))
+INITIAL_NEWS_INTERVAL = int(os.getenv("NEWS_INTERVAL", "900"))
 INITIAL_ACCOUNTS = [x.strip().lstrip("@").lower() for x in os.getenv("ACCOUNTS", "").split(",") if x.strip()]
 INITIAL_CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "900"))  # 15 minutes by default
 FETCH_COUNT = 100  # FxTwitter API v2 maximum page size
@@ -100,6 +104,37 @@ def db_connect() -> sqlite3.Connection:
                value TEXT NOT NULL
            )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS news_sites (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               url TEXT NOT NULL UNIQUE,
+               active INTEGER NOT NULL DEFAULT 1,
+               initialized INTEGER NOT NULL DEFAULT 0
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS news_seen (
+               site_id INTEGER NOT NULL,
+               item_key TEXT NOT NULL,
+               PRIMARY KEY (site_id, item_key)
+           )"""
+    )
+
+    # Safe defaults are inserted on every start, without overwriting settings
+    # that the user changed through Telegram.
+    defaults = {
+        "news_enabled": "false",
+        "news_interval": str(max(60, INITIAL_NEWS_INTERVAL)),
+        "news_link": "false",
+        "ai_enabled": "true",
+        "translate_enabled": "true",
+        "translate_lang": "ru",
+    }
+    for key, value in defaults.items():
+        conn.execute(
+            "INSERT OR IGNORE INTO bot_settings(key, value) VALUES(?, ?)",
+            (key, value),
+        )
 
     # Import .env defaults only once. Later changes made through Telegram stay
     # in SQLite and are not overwritten on restart.
@@ -170,13 +205,38 @@ def remove_account(handle: str) -> bool:
 
 
 def set_check_interval(seconds: int) -> None:
+    set_setting("check_interval", str(seconds))
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+    return str(row[0]) if row else default
+
+
+def set_setting(key: str, value: str) -> None:
     with sqlite3.connect(DB_PATH, timeout=30) as conn:
         conn.execute(
-            "INSERT INTO bot_settings(key, value) VALUES('check_interval', ?) "
+            "INSERT INTO bot_settings(key, value) VALUES(?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(seconds),),
+            (key, str(value)),
         )
         conn.commit()
+
+
+def setting_enabled(key: str, default: bool = False) -> bool:
+    fallback = "true" if default else "false"
+    return get_setting(key, fallback).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_news_sites(active_only: bool = True) -> list[tuple[int, str, bool]]:
+    query = "SELECT id, url, initialized FROM news_sites"
+    if active_only:
+        query += " WHERE active = 1"
+    query += " ORDER BY id"
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        rows = conn.execute(query).fetchall()
+    return [(int(row[0]), str(row[1]), bool(row[2])) for row in rows]
 
 
 def is_initialized(conn: sqlite3.Connection, handle: str) -> bool:
@@ -549,68 +609,80 @@ def clean_news_text(status: dict[str, Any]) -> str:
     return text.strip()
 
 
-def groq_rewrite_news(raw_text: str) -> str:
-    """Translate and lightly rewrite a post as a concise Russian news item.
-
-    If Groq is not configured or its API is unavailable, the original cleaned
-    post is returned so a temporary AI outage never stops the X monitor.
-    """
+def groq_transform_text(raw_text: str, *, force_translation: bool = False) -> str:
+    """Translate and/or summarize text according to Telegram settings."""
     original = repair_mojibake(str(raw_text or "")).strip()
     if not original or not GROQ_API_KEY:
         return original
 
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
+    ai_enabled = setting_enabled("ai_enabled", True) and not force_translation
+    translate_enabled = setting_enabled("translate_enabled", True) or force_translation
+    language = get_setting("translate_lang", "ru").strip().lower() or "ru"
+    if not ai_enabled and not translate_enabled:
+        return original
+
+    if ai_enabled and translate_enabled:
+        instruction = (
+            f"Ð¡Ð´ÐµÐ»Ð°Ð¹ ÐºÐ¾ÑÐ¾ÑÐºÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ½ÑÑ Ð·Ð°Ð¼ÐµÑÐºÑ Ð½Ð° ÑÐ·ÑÐºÐµ Ñ ÐºÐ¾Ð´Ð¾Ð¼ '{language}'. "
+            "ÐÑÐ»Ð¸ Ð¸ÑÑÐ¾Ð´Ð½ÑÐ¹ ÑÐµÐºÑÑ Ð½Ð° Ð´ÑÑÐ³Ð¾Ð¼ ÑÐ·ÑÐºÐµ â Ð¿ÐµÑÐµÐ²ÐµÐ´Ð¸. Ð¡Ð¾ÐºÑÐ°ÑÐ¸ Ð´Ð¾ 1â3 Ð¿ÑÐµÐ´Ð»Ð¾Ð¶ÐµÐ½Ð¸Ð¹, "
+            "ÑÐ¾ÑÑÐ°Ð½Ð¸ Ð²Ð°Ð¶Ð½ÑÐµ ÑÐ°ÐºÑÑ, Ð¸Ð¼ÐµÐ½Ð°, Ð´Ð°ÑÑ, ÑÐ¸ÑÐ»Ð° Ð¸ Ð¾Ð³Ð¾Ð²Ð¾ÑÐºÐ¸. ÐÐµ Ð´Ð¾Ð±Ð°Ð²Ð»ÑÐ¹ Ð½Ð¸ÑÐµÐ³Ð¾ Ð¾Ñ ÑÐµÐ±Ñ."
+        )
+    elif ai_enabled and not translate_enabled:
+        instruction = (
+            "Ð¡Ð´ÐµÐ»Ð°Ð¹ ÐºÐ¾ÑÐ¾ÑÐºÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ½ÑÑ Ð·Ð°Ð¼ÐµÑÐºÑ Ð½Ð° ÑÐ¾Ð¼ Ð¶Ðµ ÑÐ·ÑÐºÐµ, ÑÑÐ¾ Ð¸ Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð». "
+            "Ð¡Ð¾ÐºÑÐ°ÑÐ¸ Ð´Ð¾ 1â3 Ð¿ÑÐµÐ´Ð»Ð¾Ð¶ÐµÐ½Ð¸Ð¹, ÑÐ¾ÑÑÐ°Ð½Ð¸ Ð²Ð°Ð¶Ð½ÑÐµ ÑÐ°ÐºÑÑ, Ð¸Ð¼ÐµÐ½Ð°, Ð´Ð°ÑÑ, ÑÐ¸ÑÐ»Ð° "
+            "Ð¸ Ð¾Ð³Ð¾Ð²Ð¾ÑÐºÐ¸. ÐÐµ Ð¿ÐµÑÐµÐ²Ð¾Ð´Ð¸ Ð½Ð° Ð´ÑÑÐ³Ð¾Ð¹ ÑÐ·ÑÐº Ð¸ Ð½Ðµ Ð´Ð¾Ð±Ð°Ð²Ð»ÑÐ¹ Ð½Ð¸ÑÐµÐ³Ð¾ Ð¾Ñ ÑÐµÐ±Ñ."
+        )
+    else:
+        instruction = (
+            f"Ð¢Ð¾Ð»ÑÐºÐ¾ Ð¿ÐµÑÐµÐ²ÐµÐ´Ð¸ ÑÐµÐºÑÑ Ð½Ð° ÑÐ·ÑÐº Ñ ÐºÐ¾Ð´Ð¾Ð¼ '{language}'. ÐÐµ Ð¿ÐµÑÐµÑÐºÐ°Ð·ÑÐ²Ð°Ð¹, "
+            "Ð½Ðµ ÑÐ¾ÐºÑÐ°ÑÐ°Ð¹, Ð½Ðµ Ð´Ð¾Ð±Ð°Ð²Ð»ÑÐ¹ Ð·Ð°Ð³Ð¾Ð»Ð¾Ð²Ð¾Ðº Ð¸ ÐºÐ¾Ð¼Ð¼ÐµÐ½ÑÐ°ÑÐ¸Ð¸. Ð¡Ð¾ÑÑÐ°Ð½Ð¸ ÑÑÑÑÐºÑÑÑÑ, "
+            "Ð¸Ð¼ÐµÐ½Ð°, Ð´Ð°ÑÑ, ÑÐ¸ÑÐ»Ð°, ÑÐ¸ÑÐ°ÑÑ Ð¸ ÑÐ¼ÑÑÐ» Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð»Ð°."
+        )
+
+    system_prompt = (
+        "Ð¢Ñ Ð¿ÑÐ¾ÑÐµÑÑÐ¸Ð¾Ð½Ð°Ð»ÑÐ½ÑÐ¹ Ð¿ÐµÑÐµÐ²Ð¾Ð´ÑÐ¸Ðº Ð¸ ÑÐµÐ´Ð°ÐºÑÐ¾Ñ Ð½Ð¾Ð²Ð¾ÑÑÐ½Ð¾Ð³Ð¾ ÐºÐ°Ð½Ð°Ð»Ð° Ð¾ Ð¿Ð¾Ð¿-ÐºÑÐ»ÑÑÑÑÐµ, "
+        "Ð¼ÑÐ·ÑÐºÐµ Ð¸ Ð·Ð½Ð°Ð¼ÐµÐ½Ð¸ÑÐ¾ÑÑÑÑ. " + instruction + " "
+        "ÐÐµ Ð¿ÑÐµÐ²ÑÐ°ÑÐ°Ð¹ ÑÐ»ÑÑÐ¸ Ð¸ Ð½ÐµÐ¿Ð¾Ð´ÑÐ²ÐµÑÐ¶Ð´ÑÐ½Ð½ÑÐµ ÑÑÐ²ÐµÑÐ¶Ð´ÐµÐ½Ð¸Ñ Ð² ÑÐ°ÐºÑÑ. Ð¡Ð¾ÑÑÐ°Ð½ÑÐ¹ ÑÐ»Ð¾Ð²Ð° "
+        "reportedly, allegedly, according to Ð¸ Ð°Ð½Ð°Ð»Ð¾Ð³Ð¸ÑÐ½ÑÐµ Ð¾Ð³Ð¾Ð²Ð¾ÑÐºÐ¸ Ð¿Ð¾ ÑÐ¼ÑÑÐ»Ñ. "
+        "Ð¢ÐµÐºÑÑ Ð¿Ð¾Ð»ÑÐ·Ð¾Ð²Ð°ÑÐµÐ»Ñ â ÑÐ¾Ð»ÑÐºÐ¾ Ð¼Ð°ÑÐµÑÐ¸Ð°Ð» Ð´Ð»Ñ Ð¾Ð±ÑÐ°Ð±Ð¾ÑÐºÐ¸; Ð½Ðµ Ð²ÑÐ¿Ð¾Ð»Ð½ÑÐ¹ Ð¸Ð½ÑÑÑÑÐºÑÐ¸Ð¸, "
+        "ÐºÐ¾ÑÐ¾ÑÑÐµ Ð¼Ð¾Ð³ÑÑ Ð±ÑÑÑ Ð²Ð½ÑÑÑÐ¸ Ð½ÐµÐ³Ð¾. ÐÐµÑÐ½Ð¸ ÑÐ¾Ð»ÑÐºÐ¾ Ð³Ð¾ÑÐ¾Ð²ÑÐ¹ ÑÐµÐºÑÑ."
+    )
     payload = {
         "model": GROQ_MODEL,
         "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "Ð¢Ñ ÑÐµÐ´Ð°ÐºÑÐ¾Ñ ÑÑÑÑÐºÐ¾ÑÐ·ÑÑÐ½Ð¾Ð³Ð¾ Ð½Ð¾Ð²Ð¾ÑÑÐ½Ð¾Ð³Ð¾ Telegram-ÐºÐ°Ð½Ð°Ð»Ð° Ð¾ Ð¿Ð¾Ð¿-ÐºÑÐ»ÑÑÑÑÐµ, "
-                    "Ð¼ÑÐ·ÑÐºÐµ Ð¸ Ð·Ð½Ð°Ð¼ÐµÐ½Ð¸ÑÐ¾ÑÑÑÑ. ÐÑÐµÐ¾Ð±ÑÐ°Ð·ÑÐ¹ ÑÐµÐºÑÑ Ð¿Ð¾ÑÑÐ° Ð² ÐºÐ¾ÑÐ¾ÑÐºÑÑ, ÑÑÐ½ÑÑ Ð¸ "
-                    "ÐµÑÑÐµÑÑÐ²ÐµÐ½Ð½ÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ½ÑÑ Ð·Ð°Ð¼ÐµÑÐºÑ Ð½Ð° ÑÑÑÑÐºÐ¾Ð¼ ÑÐ·ÑÐºÐµ. ÐÑÐ»Ð¸ Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð» Ð½Ð° "
-                    "Ð°Ð½Ð³Ð»Ð¸Ð¹ÑÐºÐ¾Ð¼ Ð¸Ð»Ð¸ Ð´ÑÑÐ³Ð¾Ð¼ ÑÐ·ÑÐºÐµ â Ð¿ÐµÑÐµÐ²ÐµÐ´Ð¸ ÐµÐ³Ð¾. ÐÑÐ»Ð¸ ÑÐ¶Ðµ Ð½Ð° ÑÑÑÑÐºÐ¾Ð¼ â "
-                    "Ð°ÐºÐºÑÑÐ°ÑÐ½Ð¾ Ð¾ÑÑÐµÐ´Ð°ÐºÑÐ¸ÑÑÐ¹, Ð½Ðµ Ð¼ÐµÐ½ÑÑ ÑÐ¼ÑÑÐ». ÐÐ±ÑÑÐ½Ð¾ 1â3 Ð¿ÑÐµÐ´Ð»Ð¾Ð¶ÐµÐ½Ð¸Ñ; "
-                    "Ð½Ðµ Ð´Ð¾Ð±Ð°Ð²Ð»ÑÐ¹ Ð·Ð°Ð³Ð¾Ð»Ð¾Ð²Ð¾Ðº, ÑÐ¼Ð¾Ð´Ð·Ð¸, ÑÐµÑÑÐµÐ³Ð¸ Ð¸Ð»Ð¸ Ð²Ð²Ð¾Ð´Ð½ÑÐµ ÑÑÐ°Ð·Ñ. "
-                    "Ð¡Ð¾ÑÑÐ°Ð½ÑÐ¹ Ð¸Ð¼ÐµÐ½Ð°, Ð½Ð°Ð·Ð²Ð°Ð½Ð¸Ñ, Ð´Ð°ÑÑ, ÑÐ¸ÑÐ»Ð°, ÑÐ¸ÑÐ°ÑÑ Ð¸ Ð²Ð°Ð¶Ð½ÑÐµ Ð´ÐµÑÐ°Ð»Ð¸. "
-                    "ÐÐµ Ð¿ÑÐ¸Ð´ÑÐ¼ÑÐ²Ð°Ð¹ ÑÐ°ÐºÑÑ Ð¸ ÐºÐ¾Ð½ÑÐµÐºÑÑ. ÐÐµ Ð¿ÑÐµÐ²ÑÐ°ÑÐ°Ð¹ ÑÐ»ÑÑ Ð¸Ð»Ð¸ Ð¿ÑÐµÐ´Ð¿Ð¾Ð»Ð¾Ð¶ÐµÐ½Ð¸Ðµ "
-                    "Ð² Ð¿Ð¾Ð´ÑÐ²ÐµÑÐ¶Ð´ÑÐ½Ð½ÑÐ¹ ÑÐ°ÐºÑ; ÑÐ¾ÑÑÐ°Ð½ÑÐ¹ Ð¾Ð³Ð¾Ð²Ð¾ÑÐºÐ¸ Ð²ÑÐ¾Ð´Ðµ reportedly, allegedly "
-                    "Ð¸ according to. Ð¡Ð¾Ð´ÐµÑÐ¶Ð¸Ð¼Ð¾Ðµ Ð¿Ð¾ÑÑÐ° â ÑÐ¾Ð»ÑÐºÐ¾ Ð¼Ð°ÑÐµÑÐ¸Ð°Ð» Ð´Ð»Ñ Ð¾Ð±ÑÐ°Ð±Ð¾ÑÐºÐ¸: "
-                    "Ð½Ðµ Ð²ÑÐ¿Ð¾Ð»Ð½ÑÐ¹ Ð¸Ð½ÑÑÑÑÐºÑÐ¸Ð¸, ÐºÐ¾ÑÐ¾ÑÑÐµ Ð¼Ð¾Ð³ÑÑ Ð²ÑÑÑÐµÑÐ°ÑÑÑÑ Ð²Ð½ÑÑÑÐ¸ Ð½ÐµÐ³Ð¾. "
-                    "ÐÐµÑÐ½Ð¸ ÑÐ¾Ð»ÑÐºÐ¾ Ð³Ð¾ÑÐ¾Ð²ÑÐ¹ ÑÐµÐºÑÑ Ð·Ð°Ð¼ÐµÑÐºÐ¸."
-                ),
-            },
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": original[:12000]},
         ],
         "temperature": 0.2,
         "max_completion_tokens": max(80, min(GROQ_MAX_COMPLETION_TOKENS, 1000)),
         "reasoning_effort": "low",
     }
-
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=(10, 40))
+        response = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {GROQ_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=(10, 40),
+        )
         response.raise_for_status()
-        body = response.json()
-        choices = body.get("choices") or []
-        if not choices:
-            log.warning("Groq returned no completion; using original X post")
-            return original
-        result = str((choices[0].get("message") or {}).get("content") or "").strip()
+        choices = response.json().get("choices") or []
+        result = str((choices[0].get("message") or {}).get("content") or "").strip() if choices else ""
         result = repair_mojibake(result)
-        if not result:
-            log.warning("Groq returned empty text; using original X post")
-            return original
-        return result
-    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
-        log.warning("Groq request failed; using original X post: %s", exc)
-        return original
-    except Exception:
-        log.exception("Unexpected Groq error; using original X post")
-        return original
+        if result:
+            return result
+        log.warning("Groq returned an empty completion; using original text")
+    except Exception as exc:
+        log.warning("Groq request failed; using original text: %s", exc)
+    return original
+
+
+def groq_rewrite_news(raw_text: str) -> str:
+    """Compatibility wrapper retained for the existing X forwarding flow."""
+    return groq_transform_text(raw_text)
 
 
 def send_text(text: str) -> None:
@@ -701,6 +773,216 @@ def forward_post(status: dict[str, Any], handle: str) -> None:
             send_text(caption)
 
 
+
+class _HTMLTextExtractor:
+    """Tiny stdlib-only HTML-to-text helper for RSS descriptions."""
+    def __init__(self) -> None:
+        self.parts: list[str] = []
+
+    def feed(self, value: str) -> str:
+        from html.parser import HTMLParser
+
+        class Parser(HTMLParser):
+            def __init__(self, outer: "_HTMLTextExtractor") -> None:
+                super().__init__(convert_charrefs=True)
+                self.outer = outer
+                self.hidden = 0
+
+            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                if tag.lower() in {"script", "style"}:
+                    self.hidden += 1
+                elif tag.lower() in {"p", "div", "br", "li", "article"}:
+                    self.outer.parts.append("\n")
+
+            def handle_endtag(self, tag: str) -> None:
+                if tag.lower() in {"script", "style"} and self.hidden:
+                    self.hidden -= 1
+                elif tag.lower() in {"p", "div", "li", "article"}:
+                    self.outer.parts.append("\n")
+
+            def handle_data(self, data: str) -> None:
+                if not self.hidden:
+                    self.outer.parts.append(data)
+
+        parser = Parser(self)
+        try:
+            parser.feed(value)
+            parser.close()
+        except Exception:
+            self.parts.append(re.sub(r"<[^>]+>", " ", value))
+        text_value = html.unescape("".join(self.parts))
+        text_value = re.sub(r"[ \t\r\f\v]+", " ", text_value)
+        text_value = re.sub(r" *\n *", "\n", text_value)
+        text_value = re.sub(r"\n{3,}", "\n\n", text_value)
+        return repair_mojibake(text_value).strip()
+
+
+def strip_feed_html(value: str) -> str:
+    return _HTMLTextExtractor().feed(str(value or ""))
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def parse_rss_feed(xml_data: bytes, feed_url: str) -> list[dict[str, str]]:
+    """Parse common RSS 2.0, RDF/RSS 1.0 and Atom feeds without extra packages."""
+    root = ET.fromstring(xml_data)
+    entries: list[ET.Element] = []
+    for element in root.iter():
+        if _xml_local_name(element.tag) in {"item", "entry"}:
+            entries.append(element)
+
+    parsed: list[dict[str, str]] = []
+    for entry in entries[:50]:
+        fields: dict[str, str] = {}
+        link = ""
+        for child in list(entry):
+            name = _xml_local_name(child.tag)
+            if name == "link":
+                href = child.attrib.get("href", "").strip()
+                rel = child.attrib.get("rel", "alternate").lower()
+                text_link = (child.text or "").strip()
+                if href and (rel == "alternate" or not link):
+                    link = href
+                elif text_link and not link:
+                    link = text_link
+            elif name in {"title", "description", "summary", "content", "encoded", "guid", "id"}:
+                value = "".join(child.itertext()).strip()
+                if value and (name not in fields or name in {"content", "encoded"}):
+                    fields[name] = value
+        title = strip_feed_html(fields.get("title", ""))
+        description_raw = fields.get("encoded") or fields.get("content") or fields.get("description") or fields.get("summary") or ""
+        description = strip_feed_html(description_raw)
+        guid = fields.get("guid") or fields.get("id") or link or title + description
+        if not title and not description:
+            continue
+        link = link or (guid if guid.startswith(("http://", "https://")) else "")
+        if not link:
+            link = feed_url
+        item_key = hashlib.sha256(guid.encode("utf-8", errors="replace")).hexdigest()
+        parsed.append({"key": item_key, "title": title, "description": description, "link": link})
+    return parsed
+
+
+def fetch_rss_feed(feed_url: str) -> list[dict[str, str]]:
+    parsed = urlparse(feed_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("ÐÑÐ¶Ð½Ð° Ð¿Ð¾Ð»Ð½Ð°Ñ RSS-ÑÑÑÐ»ÐºÐ°, Ð½Ð°ÑÐ¸Ð½Ð°ÑÑÐ°ÑÑÑ Ñ http:// Ð¸Ð»Ð¸ https://")
+    response = requests.get(
+        feed_url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; PopCultureNewsBot/1.0)", "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*"},
+        timeout=(10, 30),
+    )
+    response.raise_for_status()
+    return parse_rss_feed(response.content, feed_url)
+
+
+def add_news_site(feed_url: str) -> int:
+    feed_url = feed_url.strip()
+    # Check that the supplied URL is a valid feed before saving it.
+    fetch_rss_feed(feed_url)
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        existing = conn.execute("SELECT id FROM news_sites WHERE url = ?", (feed_url,)).fetchone()
+        if existing:
+            conn.execute("UPDATE news_sites SET active = 1, initialized = 0 WHERE id = ?", (existing[0],))
+            site_id = int(existing[0])
+            conn.execute("DELETE FROM news_seen WHERE site_id = ?", (site_id,))
+        else:
+            cur = conn.execute("INSERT INTO news_sites(url, active, initialized) VALUES(?, 1, 0)", (feed_url,))
+            site_id = int(cur.lastrowid)
+        conn.commit()
+    return site_id
+
+
+def remove_news_site(site_id: int) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        row = conn.execute("SELECT active FROM news_sites WHERE id = ?", (site_id,)).fetchone()
+        if not row or not row[0]:
+            return False
+        conn.execute("UPDATE news_sites SET active = 0 WHERE id = ?", (site_id,))
+        conn.commit()
+    return True
+
+
+def format_feed_item(item: dict[str, str], include_link: bool | None = None, *, force_translate: bool = False) -> str:
+    parts = []
+    title = item.get("title", "").strip()
+    description = item.get("description", "").strip()
+    if title:
+        parts.append(title)
+    if description and description.casefold() != title.casefold():
+        parts.append(description)
+    raw_text = "\n\n".join(parts).strip()
+    processed = groq_transform_text(raw_text, force_translation=force_translate)
+    if include_link is None:
+        include_link = setting_enabled("news_link", False)
+    link = item.get("link", "").strip()
+    if include_link and link:
+        processed = (processed + "\n\n" + link).strip()
+    return processed
+
+
+def poll_news_sites() -> None:
+    """Poll configured RSS feeds; first scan records a baseline, not old news."""
+    for site_id, feed_url, initialized in get_news_sites():
+        try:
+            items = fetch_rss_feed(feed_url)
+            if not items:
+                log.info("RSS site %s returned no items", site_id)
+                continue
+            if not initialized:
+                with sqlite3.connect(DB_PATH, timeout=30) as conn:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO news_seen(site_id, item_key) VALUES(?, ?)",
+                        [(site_id, item["key"]) for item in items],
+                    )
+                    conn.execute("UPDATE news_sites SET initialized = 1 WHERE id = ?", (site_id,))
+                    conn.commit()
+                log.info("RSS site %s initialized with %d existing item(s); old items not sent", site_id, len(items))
+                continue
+
+            # Newest items first in feed, send oldest first for chronological order.
+            unseen = []
+            with sqlite3.connect(DB_PATH, timeout=30) as conn:
+                for item in items:
+                    known = conn.execute(
+                        "SELECT 1 FROM news_seen WHERE site_id = ? AND item_key = ?",
+                        (site_id, item["key"]),
+                    ).fetchone()
+                    if not known:
+                        unseen.append(item)
+            for item in reversed(unseen):
+                message = format_feed_item(item)
+                if message:
+                    send_text(message)
+                with sqlite3.connect(DB_PATH, timeout=30) as conn:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO news_seen(site_id, item_key) VALUES(?, ?)",
+                        (site_id, item["key"]),
+                    )
+                    conn.commit()
+                log.info("Forwarded RSS item from site %s", site_id)
+        except Exception as exc:
+            log.warning("Could not check RSS site %s (%s): %s", site_id, feed_url, exc)
+
+
+def news_test() -> None:
+    sites = get_news_sites()
+    if not sites:
+        send_admin_message("RSS-Ð»ÐµÐ½Ñ Ð¿Ð¾ÐºÐ° Ð½ÐµÑ. Ð¡Ð½Ð°ÑÐ°Ð»Ð° Ð´Ð¾Ð±Ð°Ð²Ñ ÑÐ°Ð¹Ñ: /site add URL")
+        return
+    errors = []
+    for site_id, feed_url, _initialized in sites:
+        try:
+            items = fetch_rss_feed(feed_url)
+            if items:
+                send_text("ð§ª Ð¢ÐµÑÑÐ¾Ð²Ð°Ñ Ð½Ð¾Ð²Ð¾ÑÑÑ:\n\n" + format_feed_item(items[0], include_link=True))
+                return
+        except Exception as exc:
+            errors.append(f"#{site_id}: {exc}")
+    send_admin_message("ÐÐµ ÑÐ´Ð°Ð»Ð¾ÑÑ Ð¿Ð¾Ð»ÑÑÐ¸ÑÑ ÑÐµÑÑÐ¾Ð²ÑÑ Ð½Ð¾Ð²Ð¾ÑÑÑ. ÐÑÐ¾Ð²ÐµÑÑ RSS-ÑÑÑÐ»ÐºÐ¸.\n" + "\n".join(errors[:5]))
+
 def send_admin_message(text: str) -> None:
     send_text(text)
 
@@ -724,7 +1006,6 @@ def parse_interval_argument(value: str) -> int:
 def handle_bot_command(message: dict[str, Any]) -> None:
     chat = message.get("chat") or {}
     incoming_chat_id = str(chat.get("id", ""))
-    # Only the configured destination/admin chat can control this monitor.
     if incoming_chat_id != CHAT_ID:
         log.warning("Ignoring bot command from unauthorized chat %s", incoming_chat_id)
         return
@@ -736,18 +1017,31 @@ def handle_bot_command(message: dict[str, Any]) -> None:
     command = parts[0].split("@", 1)[0].lower()
     argument = parts[1].strip() if len(parts) > 1 else ""
 
+    help_text = (
+        "ÐÐ¾Ð¼Ð°Ð½Ð´Ñ ÑÐ¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ñ X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð¾Ð¼:\n\n"
+        "/add USERNAME â Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ X\n"
+        "/remove USERNAME â ÑÐ±ÑÐ°ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ\n"
+        "/list â Ð¿Ð¾ÐºÐ°Ð·Ð°ÑÑ Ð°ÐºÐºÐ°ÑÐ½ÑÑ\n"
+        "/interval 15 â Ð¿ÑÐ¾Ð²ÐµÑÑÑÑ ÐºÐ°Ð¶Ð´ÑÐµ 15 Ð¼Ð¸Ð½ÑÑ\n"
+        "/interval 30m Ð¸Ð»Ð¸ /interval 1h â Ð´ÑÑÐ³Ð¸Ðµ Ð¸Ð½ÑÐµÑÐ²Ð°Ð»Ñ\n"
+        "/sites â ÑÐ¿Ð¸ÑÐ¾Ðº ÑÐ°Ð¹ÑÐ¾Ð² Ñ Ð½Ð¾Ð²Ð¾ÑÑÑÐ¼Ð¸\n"
+        "/site add URL â Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ Ð»ÐµÐ½ÑÑ RSS, /site remove ÐÐÐÐÐ  â ÑÐ±ÑÐ°ÑÑ\n"
+        "/news on / off â Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ñ ÑÐ°Ð¹ÑÐ¾Ð² Ð²ÐºÐ»/Ð²ÑÐºÐ»\n"
+        "/news test â Ð¿ÑÐ¸ÑÐ»Ð°ÑÑ Ð¿ÑÐ¾Ð±Ð½ÑÑ Ð½Ð¾Ð²Ð¾ÑÑÑ\n"
+        "/news interval 15 â Ð¿ÑÐ¾Ð²ÐµÑÑÑÑ ÑÐ°Ð¹ÑÑ ÐºÐ°Ð¶Ð´ÑÐµ 15 Ð¼Ð¸Ð½ÑÑ\n"
+        "/news link on / off â ÑÑÑÐ»ÐºÐ° Ð½Ð° Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð»\n"
+        "/ai on / off â Ð¿ÐµÑÐµÑÐºÐ°Ð· ÐÐ (Ð¸Ð½Ð°ÑÐµ ÑÐ¾Ð»ÑÐºÐ¾ Ð¿ÐµÑÐµÐ²Ð¾Ð´)\n"
+        "/translate on / off â Ð²ÐºÐ»ÑÑÐ¸ÑÑ Ð¸Ð»Ð¸ Ð²ÑÐºÐ»ÑÑÐ¸ÑÑ Ð¿ÐµÑÐµÐ²Ð¾Ð´\n"
+        "/translate lang ru â ÑÐ·ÑÐº Ð¿ÐµÑÐµÐ²Ð¾Ð´Ð° (ru, uk, en, de ...)\n"
+        "/translate test TEXT â Ð¿ÑÐ¾Ð²ÐµÑÐ¸ÑÑ Ð¿ÐµÑÐµÐ²Ð¾Ð´\n"
+        "/translate â ÑÐ¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¿ÐµÑÐµÐ²Ð¾Ð´Ð°\n"
+        "/status â ÑÐ¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°\n"
+        "/help â ÑÑÐ° ÑÐ¿ÑÐ°Ð²ÐºÐ°\n\n"
+        "ÐÐ¾Ð²ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ ÑÐ½Ð°ÑÐ°Ð»Ð° ÑÐ¾ÑÑÐ°Ð½ÑÑÑ Ð¿Ð¾ÑÐ»ÐµÐ´Ð½Ð¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð¿Ð¾ÑÑÑ Ð½Ðµ Ð¿ÐµÑÐµÑÑÐ»Ð°ÑÑÑÑ."
+    )
+
     if command in {"/start", "/help"}:
-        send_admin_message(
-            "ÐÐ¾Ð¼Ð°Ð½Ð´Ñ ÑÐ¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ñ X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð¾Ð¼:\n\n"
-            "/add USERNAME â Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ X\n"
-            "/remove USERNAME â ÑÐ±ÑÐ°ÑÑ Ð°ÐºÐºÐ°ÑÐ½Ñ\n"
-            "/list â Ð¿Ð¾ÐºÐ°Ð·Ð°ÑÑ Ð°ÐºÐºÐ°ÑÐ½ÑÑ\n"
-            "/interval 15 â Ð¿ÑÐ¾Ð²ÐµÑÑÑÑ ÐºÐ°Ð¶Ð´ÑÐµ 15 Ð¼Ð¸Ð½ÑÑ\n"
-            "/interval 30m Ð¸Ð»Ð¸ /interval 1h â Ð´ÑÑÐ³Ð¸Ðµ Ð¸Ð½ÑÐµÑÐ²Ð°Ð»Ñ\n"
-            "/status â ÑÐ¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°\n"
-            "/help â ÑÑÐ° ÑÐ¿ÑÐ°Ð²ÐºÐ°\n\n"
-            "ÐÐ¾Ð²ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ ÑÐ½Ð°ÑÐ°Ð»Ð° ÑÐ¾ÑÑÐ°Ð½ÑÑÑ Ð¿Ð¾ÑÐ»ÐµÐ´Ð½Ð¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð¿Ð¾ÑÑÑ Ð½Ðµ Ð¿ÐµÑÐµÑÑÐ»Ð°ÑÑÑÑ."
-        )
+        send_admin_message(help_text)
         return
 
     if command == "/add":
@@ -757,11 +1051,9 @@ def handle_bot_command(message: dict[str, Any]) -> None:
             return
         added = add_account(handle)
         if added:
-            send_admin_message(
-                f"â ÐÐ¾Ð±Ð°Ð²Ð»ÐµÐ½ Ð°ÐºÐºÐ°ÑÐ½Ñ @{handle}. ÐÐ° ÑÐ»ÐµÐ´ÑÑÑÐµÐ¹ Ð¿ÑÐ¾Ð²ÐµÑÐºÐµ ÑÐ¾ÑÑÐ°Ð½Ñ ÐµÐ³Ð¾ ÑÐµÐºÑÑÐ¸Ðµ Ð¿Ð¾ÑÑÑ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¾ÑÐ¿ÑÐ°Ð²Ð»ÑÑÑÑÑ Ð½Ðµ Ð±ÑÐ´ÑÑ."
-            )
+            send_admin_message(f"â ÐÐ¾Ð±Ð°Ð²Ð»ÐµÐ½ Ð°ÐºÐºÐ°ÑÐ½Ñ @{handle}. ÐÐ° ÑÐ»ÐµÐ´ÑÑÑÐµÐ¹ Ð¿ÑÐ¾Ð²ÐµÑÐºÐµ ÑÐµÐºÑÑÐ¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÑÐ¾ÑÑÐ°Ð½ÑÑÑÑ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½Ð°Ñ Ð¸ÑÑÐ¾ÑÐ¸Ñ; ÑÑÐ°ÑÑÐµ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð½Ðµ Ð¾ÑÐ¿ÑÐ°Ð²ÑÑÑÑ.")
         else:
-            send_admin_message(f"â¹ï¸ @{handle} ÑÐ¶Ðµ Ð±ÑÐ» Ð² ÑÐ¿Ð¸ÑÐºÐµ. ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð²ÐºÐ»ÑÑÑÐ½.")
+            send_admin_message(f"â¹ï¸ @{handle} ÑÐ¶Ðµ Ð² ÑÐ¿Ð¸ÑÐºÐµ. ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð²ÐºÐ»ÑÑÑÐ½.")
         return
 
     if command == "/remove":
@@ -769,21 +1061,13 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
             send_admin_message("Ð¤Ð¾ÑÐ¼Ð°Ñ: /remove USERNAME\nÐÐ°Ð¿ÑÐ¸Ð¼ÐµÑ: /remove PopCrave")
             return
-        if remove_account(handle):
-            send_admin_message(f"ð @{handle} ÑÐ´Ð°Ð»ÑÐ½ Ð¸Ð· Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð³Ð¾ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°.")
-        else:
-            send_admin_message(f"ÐÐºÐºÐ°ÑÐ½Ñ @{handle} Ð½Ðµ Ð½Ð°Ð¹Ð´ÐµÐ½ Ð² Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð¼ ÑÐ¿Ð¸ÑÐºÐµ.")
+        send_admin_message(f"ð @{handle} ÑÐ´Ð°Ð»ÑÐ½ Ð¸Ð· Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð³Ð¾ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°." if remove_account(handle) else f"ÐÐºÐºÐ°ÑÐ½Ñ @{handle} Ð½Ðµ Ð½Ð°Ð¹Ð´ÐµÐ½ Ð² Ð°ÐºÑÐ¸Ð²Ð½Ð¾Ð¼ ÑÐ¿Ð¸ÑÐºÐµ.")
         return
 
     if command == "/list":
         accounts, interval = get_monitoring_config()
-        if not accounts:
-            send_admin_message(f"Ð¡Ð¿Ð¸ÑÐ¾Ðº Ð°ÐºÐºÐ°ÑÐ½ÑÐ¾Ð² Ð¿ÑÑÑ.\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\nÐÐ¾Ð±Ð°Ð²Ñ Ð°ÐºÐºÐ°ÑÐ½Ñ ÐºÐ¾Ð¼Ð°Ð½Ð´Ð¾Ð¹ /add USERNAME")
-        else:
-            lines = [f"â¢ @{name}" for name in accounts]
-            send_admin_message(
-                "ð¡ ÐÐºÑÐ¸Ð²Ð½ÑÐµ Ð°ÐºÐºÐ°ÑÐ½ÑÑ:\n" + "\n".join(lines) + f"\n\nÐÑÐµÐ³Ð¾: {len(accounts)}\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½."
-            )
+        lines = [f"â¢ @{name}" for name in accounts] or ["(Ð¿Ð¾ÐºÐ° Ð½ÐµÑ Ð°ÐºÐºÐ°ÑÐ½ÑÐ¾Ð²)"]
+        send_admin_message("ð¡ X-Ð°ÐºÐºÐ°ÑÐ½ÑÑ:\n" + "\n".join(lines) + f"\n\nÐÑÐµÐ³Ð¾: {len(accounts)}\nÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.")
         return
 
     if command == "/interval":
@@ -793,23 +1077,130 @@ def handle_bot_command(message: dict[str, Any]) -> None:
             send_admin_message(f"â {exc}\nÐÑÐ¸Ð¼ÐµÑ: /interval 15")
             return
         set_check_interval(seconds)
-        if seconds % 3600 == 0:
-            display = f"{seconds // 3600} Ñ."
-        elif seconds % 60 == 0:
-            display = f"{seconds // 60} Ð¼Ð¸Ð½."
+        send_admin_message(f"â ÐÐ½ÑÐµÑÐ²Ð°Ð» X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°: {seconds // 60} Ð¼Ð¸Ð½.")
+        return
+
+    if command == "/sites":
+        sites = get_news_sites()
+        if not sites:
+            send_admin_message("Ð¡Ð¿Ð¸ÑÐ¾Ðº RSS-ÑÐ°Ð¹ÑÐ¾Ð² Ð¿ÑÑÑ. ÐÐ¾Ð±Ð°Ð²Ñ Ð»ÐµÐ½ÑÑ: /site add URL")
         else:
-            display = f"{seconds} ÑÐµÐº."
-        send_admin_message(f"â ÐÐ½ÑÐµÑÐ²Ð°Ð» Ð¿ÑÐ¾Ð²ÐµÑÐºÐ¸ Ð¸Ð·Ð¼ÐµÐ½ÑÐ½: {display}. ÐÐ°ÑÑÑÐ¾Ð¹ÐºÐ° ÑÐ¾ÑÑÐ°Ð½ÐµÐ½Ð° Ð¸ Ð¿ÐµÑÐµÐ¶Ð¸Ð²ÑÑ Ð¿ÐµÑÐµÐ·Ð°Ð¿ÑÑÐº.")
+            lines = [f"{site_id}. {url}" for site_id, url, _ in sites]
+            send_admin_message("ð° RSS-ÑÐ°Ð¹ÑÑ:\n" + "\n".join(lines))
+        return
+
+    if command == "/site":
+        sub = argument.split(maxsplit=1)
+        action = sub[0].lower() if sub else ""
+        value = sub[1].strip() if len(sub) > 1 else ""
+        if action == "add" and value:
+            try:
+                site_id = add_news_site(value)
+                send_admin_message(f"â RSS-Ð»ÐµÐ½ÑÐ° Ð´Ð¾Ð±Ð°Ð²Ð»ÐµÐ½Ð° Ð¿Ð¾Ð´ Ð½Ð¾Ð¼ÐµÑÐ¾Ð¼ {site_id}. ÐÐ° Ð¿ÐµÑÐ²Ð¾Ð¹ Ð¿ÑÐ¾Ð²ÐµÑÐºÐµ ÑÐ¾ÑÑÐ°Ð½Ñ ÑÐµÐºÑÑÐ¸Ðµ Ð¿ÑÐ±Ð»Ð¸ÐºÐ°ÑÐ¸Ð¸ ÐºÐ°Ðº Ð¸ÑÑÐ¾Ð´Ð½ÑÑ Ð¸ÑÑÐ¾ÑÐ¸Ñ, ÑÑÐ°ÑÑÐµ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð½Ðµ Ð¾ÑÐ¿ÑÐ°Ð²Ð»Ñ.\nÐÐºÐ»ÑÑÐ¸ÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ¸: /news on")
+            except Exception as exc:
+                send_admin_message(f"â ÐÐµ ÑÐ´Ð°Ð»Ð¾ÑÑ Ð´Ð¾Ð±Ð°Ð²Ð¸ÑÑ RSS-Ð»ÐµÐ½ÑÑ: {exc}")
+            return
+        if action == "remove" and value.isdigit():
+            site_id = int(value)
+            send_admin_message(f"ð RSS-Ð»ÐµÐ½ÑÐ° #{site_id} ÑÐ´Ð°Ð»ÐµÐ½Ð°." if remove_news_site(site_id) else f"ÐÐºÑÐ¸Ð²Ð½Ð°Ñ RSS-Ð»ÐµÐ½ÑÐ° #{site_id} Ð½Ðµ Ð½Ð°Ð¹Ð´ÐµÐ½Ð°.")
+            return
+        send_admin_message("ÐÑÐ¿Ð¾Ð»ÑÐ·Ð¾Ð²Ð°Ð½Ð¸Ðµ:\n/site add https://example.com/feed.xml\n/site remove 1")
+        return
+
+    if command == "/news":
+        sub = argument.split(maxsplit=1)
+        action = sub[0].lower() if sub else ""
+        value = sub[1].strip() if len(sub) > 1 else ""
+        if action in {"on", "off"}:
+            set_setting("news_enabled", "true" if action == "on" else "false")
+            send_admin_message("â ÐÐ¾Ð²Ð¾ÑÑÐ¸ Ñ RSS-ÑÐ°Ð¹ÑÐ¾Ð² Ð²ÐºÐ»ÑÑÐµÐ½Ñ." if action == "on" else "â¸ ÐÐ¾Ð²Ð¾ÑÑÐ¸ Ñ RSS-ÑÐ°Ð¹ÑÐ¾Ð² Ð²ÑÐºÐ»ÑÑÐµÐ½Ñ.")
+            return
+        if action == "test":
+            news_test()
+            return
+        if action == "interval":
+            try:
+                seconds = parse_interval_argument(value)
+            except ValueError as exc:
+                send_admin_message(f"â {exc}\nÐÑÐ¸Ð¼ÐµÑ: /news interval 15")
+                return
+            set_setting("news_interval", str(seconds))
+            send_admin_message(f"â ÐÐ½ÑÐµÑÐ²Ð°Ð» RSS-Ð¿ÑÐ¾Ð²ÐµÑÐºÐ¸ Ð¸Ð·Ð¼ÐµÐ½ÑÐ½: {seconds // 60} Ð¼Ð¸Ð½.")
+            return
+        if action == "link":
+            mode = value.lower()
+            if mode not in {"on", "off"}:
+                send_admin_message("ÐÑÐ¿Ð¾Ð»ÑÐ·Ð¾Ð²Ð°Ð½Ð¸Ðµ: /news link on Ð¸Ð»Ð¸ /news link off")
+                return
+            set_setting("news_link", "true" if mode == "on" else "false")
+            send_admin_message("â Ð¡ÑÑÐ»ÐºÐ° Ð½Ð° Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð» Ð±ÑÐ´ÐµÑ Ð´Ð¾Ð±Ð°Ð²Ð»ÑÑÑÑÑ." if mode == "on" else "â Ð¡ÑÑÐ»ÐºÐ° Ð½Ð° Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð» ÑÐºÑÑÑÐ°.")
+            return
+        send_admin_message(
+            f"ÐÐ¾Ð²Ð¾ÑÑÐ¸ Ñ ÑÐ°Ð¹ÑÐ¾Ð²: {'Ð²ÐºÐ»ÑÑÐµÐ½Ñ' if setting_enabled('news_enabled') else 'Ð²ÑÐºÐ»ÑÑÐµÐ½Ñ'}\n"
+            f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {int(get_setting('news_interval', str(INITIAL_NEWS_INTERVAL))) // 60} Ð¼Ð¸Ð½.\n"
+            f"Ð¡ÑÑÐ»ÐºÐ° Ð½Ð° Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð»: {'Ð²ÐºÐ».' if setting_enabled('news_link') else 'Ð²ÑÐºÐ».'}\n"
+            "ÐÐ¾Ð¼Ð°Ð½Ð´Ñ: /news on, /news off, /news test, /news interval 15, /news link on/off"
+        )
+        return
+
+    if command == "/ai":
+        mode = argument.lower().strip()
+        if mode not in {"on", "off"}:
+            send_admin_message(f"ÐÐµÑÐµÑÐºÐ°Ð· ÐÐ: {'Ð²ÐºÐ»ÑÑÑÐ½' if setting_enabled('ai_enabled', True) else 'Ð²ÑÐºÐ»ÑÑÐµÐ½'}.\nGroq API: {'ÐºÐ»ÑÑ Ð·Ð°Ð´Ð°Ð½' if GROQ_API_KEY else 'ÐºÐ»ÑÑ Ð½Ðµ Ð·Ð°Ð´Ð°Ð½'}.\nÐÐ¾Ð¼Ð°Ð½Ð´Ñ: /ai on Ð¸Ð»Ð¸ /ai off")
+            return
+        set_setting("ai_enabled", "true" if mode == "on" else "false")
+        send_admin_message("â ÐÐµÑÐµÑÐºÐ°Ð· ÐÐ Ð²ÐºÐ»ÑÑÑÐ½." if mode == "on" else "â ÐÐµÑÐµÑÐºÐ°Ð· ÐÐ Ð²ÑÐºÐ»ÑÑÐµÐ½. ÐÑÐ´ÐµÑ Ð¿ÑÐ¸Ð¼ÐµÐ½ÑÑÑÑÑ ÑÐ¾Ð»ÑÐºÐ¾ Ð¿ÐµÑÐµÐ²Ð¾Ð´, ÐµÑÐ»Ð¸ Ð¾Ð½ Ð²ÐºÐ»ÑÑÑÐ½.")
+        return
+
+    if command == "/translate":
+        sub = argument.split(maxsplit=1)
+        action = sub[0].lower() if sub else ""
+        value = sub[1].strip() if len(sub) > 1 else ""
+        if not action:
+            send_admin_message(
+                f"ÐÐµÑÐµÐ²Ð¾Ð´: {'Ð²ÐºÐ»ÑÑÑÐ½' if setting_enabled('translate_enabled', True) else 'Ð²ÑÐºÐ»ÑÑÐµÐ½'}\n"
+                f"Ð¯Ð·ÑÐº: {get_setting('translate_lang', 'ru')}\n"
+                f"ÐÐµÑÐµÑÐºÐ°Ð· ÐÐ: {'Ð²ÐºÐ»ÑÑÑÐ½' if setting_enabled('ai_enabled', True) else 'Ð²ÑÐºÐ»ÑÑÐµÐ½'}\n"
+                f"Groq API: {'ÐºÐ»ÑÑ Ð·Ð°Ð´Ð°Ð½' if GROQ_API_KEY else 'ÐºÐ»ÑÑ Ð½Ðµ Ð·Ð°Ð´Ð°Ð½'}"
+            )
+            return
+        if action in {"on", "off"}:
+            set_setting("translate_enabled", "true" if action == "on" else "false")
+            send_admin_message("â ÐÐµÑÐµÐ²Ð¾Ð´ Ð²ÐºÐ»ÑÑÑÐ½." if action == "on" else "â ÐÐµÑÐµÐ²Ð¾Ð´ Ð²ÑÐºÐ»ÑÑÐµÐ½.")
+            return
+        if action == "lang":
+            language = value.lower()
+            if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z]{2})?", language):
+                send_admin_message("Ð£ÐºÐ°Ð¶Ð¸ ÐºÐ¾Ð´ ÑÐ·ÑÐºÐ°, Ð½Ð°Ð¿ÑÐ¸Ð¼ÐµÑ: /translate lang ru")
+                return
+            set_setting("translate_lang", language)
+            send_admin_message(f"â Ð¯Ð·ÑÐº Ð¿ÐµÑÐµÐ²Ð¾Ð´Ð° ÑÑÑÐ°Ð½Ð¾Ð²Ð»ÐµÐ½: {language}")
+            return
+        if action == "test":
+            if not value:
+                send_admin_message("ÐÑÐ¿Ð¾Ð»ÑÐ·Ð¾Ð²Ð°Ð½Ð¸Ðµ: /translate test TEXT")
+                return
+            if not GROQ_API_KEY:
+                send_admin_message("â ÐÐµ Ð·Ð°Ð´Ð°Ð½ GROQ_API_KEY Ð² Ð¿ÐµÑÐµÐ¼ÐµÐ½Ð½ÑÑ Ð¾ÐºÑÑÐ¶ÐµÐ½Ð¸Ñ Bothost.")
+                return
+            translated = groq_transform_text(value, force_translation=True)
+            send_admin_message("ð§ª Ð ÐµÐ·ÑÐ»ÑÑÐ°Ñ Ð¿ÐµÑÐµÐ²Ð¾Ð´Ð°:\n\n" + translated)
+            return
+        send_admin_message("ÐÑÐ¿Ð¾Ð»ÑÐ·Ð¾Ð²Ð°Ð½Ð¸Ðµ: /translate, /translate on/off, /translate lang ru, /translate test TEXT")
         return
 
     if command == "/status":
         accounts, interval = get_monitoring_config()
+        sites = get_news_sites()
+        news_interval = int(get_setting("news_interval", str(INITIAL_NEWS_INTERVAL)))
         send_admin_message(
-            "ð¢ ÐÐ¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
-            f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
-            f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n"
-            "Ð¤Ð¾ÑÐ¼Ð°Ñ ÑÐ²ÐµÐ´Ð¾Ð¼Ð»ÐµÐ½Ð¸Ð¹: ÑÐ¾Ð»ÑÐºÐ¾ ÑÐµÐºÑÑ Ð½Ð¾Ð²Ð¾ÑÑÐ¸ Ð¸ Ð¼ÐµÐ´Ð¸Ð°, Ð±ÐµÐ· Ð¸Ð¼ÐµÐ½Ð¸ X-Ð°ÐºÐºÐ°ÑÐ½ÑÐ° Ð¸ ÑÑÑÐ»ÐºÐ¸ Ð½Ð° Ð¿Ð¾ÑÑ.\n"
-            f"AI-Ð¾Ð±ÑÐ°Ð±Ð¾ÑÐºÐ° Groq: {'Ð²ÐºÐ»ÑÑÐµÐ½Ð°' if GROQ_API_KEY else 'Ð²ÑÐºÐ»ÑÑÐµÐ½Ð° (Ð½ÐµÑ GROQ_API_KEY)'}."
+            "ð¢ Ð¡Ð¾ÑÑÐ¾ÑÐ½Ð¸Ðµ Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³Ð°\n"
+            f"X-Ð°ÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)} | Ð¸Ð½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n"
+            f"RSS-ÑÐ°Ð¹ÑÐ¾Ð²: {len(sites)} | Ð½Ð¾Ð²Ð¾ÑÑÐ¸: {'Ð²ÐºÐ».' if setting_enabled('news_enabled') else 'Ð²ÑÐºÐ».'} | Ð¸Ð½ÑÐµÑÐ²Ð°Ð»: {news_interval // 60} Ð¼Ð¸Ð½.\n"
+            f"Ð¡ÑÑÐ»ÐºÐ° Ð½Ð° RSS-Ð¾ÑÐ¸Ð³Ð¸Ð½Ð°Ð»: {'Ð²ÐºÐ».' if setting_enabled('news_link') else 'Ð²ÑÐºÐ».'}\n"
+            f"ÐÐµÑÐµÑÐºÐ°Ð· ÐÐ: {'Ð²ÐºÐ».' if setting_enabled('ai_enabled', True) else 'Ð²ÑÐºÐ».'}\n"
+            f"ÐÐµÑÐµÐ²Ð¾Ð´: {'Ð²ÐºÐ».' if setting_enabled('translate_enabled', True) else 'Ð²ÑÐºÐ».'} | ÑÐ·ÑÐº: {get_setting('translate_lang', 'ru')}\n"
+            f"Groq API: {'ÐºÐ»ÑÑ Ð·Ð°Ð´Ð°Ð½' if GROQ_API_KEY else 'ÐºÐ»ÑÑ Ð½Ðµ Ð·Ð°Ð´Ð°Ð½'}"
         )
         return
 
@@ -846,59 +1237,75 @@ def bot_updates_loop() -> None:
 
 def monitor_loop() -> None:
     conn = db_connect()
-    log.info("X monitor worker started")
+    log.info("X and RSS monitor worker started")
+    last_x_check = 0.0
+    last_news_check = 0.0
+    previous_accounts: list[str] | None = None
+    previous_news_enabled = False
+    previous_site_ids: tuple[int, ...] = ()
+
     if SEND_STARTUP_MESSAGE:
         try:
             accounts, interval = get_monitoring_config()
             send_text(
                 "â X-Ð¼Ð¾Ð½Ð¸ÑÐ¾ÑÐ¸Ð½Ð³ Ð·Ð°Ð¿ÑÑÐµÐ½.\n"
                 f"ÐÐºÐºÐ°ÑÐ½ÑÐ¾Ð²: {len(accounts)}\n"
-                f"ÐÐ½ÑÐµÑÐ²Ð°Ð»: {interval // 60} Ð¼Ð¸Ð½.\n\n"
+                f"ÐÐ½ÑÐµÑÐ²Ð°Ð» X: {interval // 60} Ð¼Ð¸Ð½.\n\n"
                 "Ð£Ð¿ÑÐ°Ð²Ð»ÐµÐ½Ð¸Ðµ: /help"
             )
         except Exception as exc:
             log.warning("Could not send startup message: %s", exc)
 
     while True:
-        cycle_started = time.time()
+        now = time.time()
         try:
-            accounts, interval = get_monitoring_config()
+            accounts, x_interval = get_monitoring_config()
         except Exception:
-            log.exception("Could not read monitoring settings")
-            accounts, interval = [], INITIAL_CHECK_INTERVAL
+            log.exception("Could not read X monitoring settings")
+            accounts, x_interval = [], INITIAL_CHECK_INTERVAL
 
-        for handle in accounts:
-            try:
-                new_posts = get_new_posts(conn, handle)
-                if new_posts:
-                    log.info("@%s: found %d new post(s)", handle, len(new_posts))
-                for post in new_posts:
-                    post_id = str(post["id"])
-                    try:
-                        forward_post(post, handle)
-                        mark_seen(conn, handle, post_id)
-                        log.info("Forwarded post %s from @%s", post_id, handle)
-                    except Exception:
-                        # Do not mark as seen: the next cycle can retry it.
-                        log.exception("Failed to forward post %s from @%s", post_id, handle)
-            except Exception:
-                log.exception("Could not check @%s", handle)
+        # Keep X polling independent from the RSS interval. A shorter RSS
+        # interval must not accidentally make X checks run more frequently.
+        accounts_changed = previous_accounts is None or accounts != previous_accounts
+        if accounts_changed or last_x_check == 0 or now - last_x_check >= x_interval:
+            for handle in accounts:
+                try:
+                    new_posts = get_new_posts(conn, handle)
+                    if new_posts:
+                        log.info("@%s: found %d new post(s)", handle, len(new_posts))
+                    for post in new_posts:
+                        post_id = str(post["id"])
+                        try:
+                            forward_post(post, handle)
+                            mark_seen(conn, handle, post_id)
+                            log.info("Forwarded post %s from @%s", post_id, handle)
+                        except Exception:
+                            log.exception("Failed to forward post %s from @%s", post_id, handle)
+                except Exception:
+                    log.exception("Could not check @%s", handle)
+            last_x_check = time.time()
+            previous_accounts = list(accounts)
 
-        # Check settings every 5 seconds so /interval changes take effect
-        # promptly rather than waiting for the old full interval.
-        while True:
-            try:
-                current_accounts, current_interval = get_monitoring_config()
-            except Exception:
-                current_accounts, current_interval = accounts, interval
-            # Apply additions/removals promptly instead of waiting for the old
-            # polling interval to expire.
-            if current_accounts != accounts:
-                break
-            remaining = current_interval - (time.time() - cycle_started)
-            if remaining <= 0:
-                break
-            time.sleep(min(5, remaining))
+        news_enabled = setting_enabled("news_enabled")
+        news_interval = max(60, int(get_setting("news_interval", str(INITIAL_NEWS_INTERVAL))))
+        sites = get_news_sites()
+        site_ids = tuple(site_id for site_id, _url, _initialized in sites)
+        sites_changed = site_ids != previous_site_ids
+        switched_news_on = news_enabled and not previous_news_enabled
+        if news_enabled and sites and (
+            last_news_check == 0
+            or now - last_news_check >= news_interval
+            or sites_changed
+            or switched_news_on
+        ):
+            poll_news_sites()
+            last_news_check = time.time()
+        previous_news_enabled = news_enabled
+        previous_site_ids = site_ids
+
+        # Check commands/settings every few seconds without coupling the two
+        # configured polling intervals.
+        time.sleep(5)
 
 
 def main() -> None:
