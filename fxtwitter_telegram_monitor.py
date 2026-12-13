@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import os
@@ -15,13 +16,23 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlparse
+from html import unescape
+from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import requests
 from dotenv import load_dotenv
 
+try:  # needed for website news; X monitoring works without it
+    import feedparser
+except ImportError:  # pragma: no cover
+    feedparser = None
+try:  # optional: nicer HTML-to-text; a regex fallback is used without it
+    from bs4 import BeautifulSoup
+except ImportError:  # pragma: no cover
+    BeautifulSoup = None
 
-APP_VERSION = "2.6"
+
+APP_VERSION = "3.1"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -46,6 +57,30 @@ DEEPL_API_KEY = os.getenv("DEEPL_API_KEY", "").strip()
 DEFAULT_TRANSLATE_LANG = os.getenv("TRANSLATE_LANG", "ru").strip().lower() or "ru"
 GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
 TRANSLATE_CHUNK_LIMIT = 1800
+# Website news + AI summaries. Free keys: Gemini (aistudio.google.com),
+# Groq (console.groq.com). Model names change often, so they live in env vars.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
+DEFAULT_NEWS_INTERVAL = int(os.getenv("NEWS_INTERVAL", "900"))  # 15 minutes
+NEWS_MAX_PER_CYCLE = int(os.getenv("NEWS_MAX_PER_CYCLE", "5"))
+NEWS_MAX_AGE_HOURS = int(os.getenv("NEWS_MAX_AGE_HOURS", "48"))
+# Minimum number of sentences in the AI summary (the model may write up to +2).
+NEWS_SUMMARY_SENTENCES = max(2, int(os.getenv("NEWS_SUMMARY_SENTENCES", "5")))
+DEFAULT_FEEDS = [
+    ("Billboard", "https://www.billboard.com/feed/"),
+    ("Billboard Music News", "https://www.billboard.com/c/music/music-news/feed/"),
+    ("Variety", "https://variety.com/feed/"),
+    ("Variety Music", "https://variety.com/v/music/feed/"),
+    ("Variety Film", "https://variety.com/v/film/feed/"),
+    ("Rolling Stone", "https://www.rollingstone.com/feed/"),
+    ("Rolling Stone Music", "https://www.rollingstone.com/music/feed/"),
+    ("Pitchfork", "https://pitchfork.com/feed/rss"),
+    ("Pitchfork News", "https://pitchfork.com/rss/news/"),
+    ("Deadline", "https://deadline.com/feed/"),
+    ("NME", "https://www.nme.com/feed"),
+]
 # After this many failed cycles in a row for one account, tell the admin once.
 FAILURE_ALERT_THRESHOLD = 6
 
@@ -77,6 +112,19 @@ session.headers.update(
     {
         "User-Agent": "Mozilla/5.0 (compatible; PersonalXMonitor/1.0)",
         "Accept": "application/json",
+    }
+)
+
+# Browser-like session for news sites, article pages and images.
+web_session = requests.Session()
+web_session.headers.update(
+    {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
     }
 )
 
@@ -140,6 +188,19 @@ def db_connect() -> sqlite3.Connection:
            )"""
     )
     conn.execute(
+        """CREATE TABLE IF NOT EXISTS feeds (
+               url TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               initialized INTEGER NOT NULL DEFAULT 0
+           )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS seen_articles (
+               key TEXT PRIMARY KEY,
+               ts INTEGER NOT NULL
+           )"""
+    )
+    conn.execute(
         """CREATE TABLE IF NOT EXISTS bot_settings (
                key TEXT PRIMARY KEY,
                value TEXT NOT NULL
@@ -164,6 +225,14 @@ def db_connect() -> sqlite3.Connection:
         conn.execute(
             "INSERT OR REPLACE INTO bot_settings(key, value) VALUES('bootstrapped', '1')"
         )
+    # Default news feeds are added once; later /site changes are never overwritten.
+    if not conn.execute("SELECT 1 FROM bot_settings WHERE key = 'feeds_bootstrapped'").fetchone():
+        for feed_name, feed_url in DEFAULT_FEEDS:
+            conn.execute(
+                "INSERT OR IGNORE INTO feeds(url, name, initialized) VALUES(?, ?, 0)",
+                (feed_url, feed_name),
+            )
+        conn.execute("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('feeds_bootstrapped', '1')")
     conn.commit()
     return conn
 
@@ -538,11 +607,13 @@ def infer_photo_extension(url: str, content_type: str) -> tuple[str, str]:
     return ".jpg", "image/jpeg"
 
 
-def download_media(kind: str, urls: list[str], index: int) -> DownloadedMedia | None:
+def download_media(
+    kind: str, urls: list[str], index: int, sess: requests.Session | None = None
+) -> DownloadedMedia | None:
     max_bytes = MAX_PHOTO_BYTES if kind == "photo" else MAX_VIDEO_BYTES
     for url in urls:
         try:
-            with session.get(url, stream=True, timeout=(15, 90)) as response:
+            with (sess or session).get(url, stream=True, timeout=(15, 90)) as response:
                 response.raise_for_status()
                 content_length = response.headers.get("Content-Length")
                 if content_length and int(content_length) > max_bytes:
@@ -867,6 +938,13 @@ def handle_bot_command(message: dict[str, Any]) -> None:
             "/list — показать аккаунты\n"
             "/interval 15 — проверять каждые 15 минут\n"
             "/interval 30m или /interval 1h — другие интервалы\n"
+            "/sites — список сайтов с новостями\n"
+            "/site add URL — добавить ленту RSS, /site remove НОМЕР — убрать\n"
+            "/news on / off — новости с сайтов вкл/выкл\n"
+            "/news test — прислать пробную новость\n"
+            "/news interval 15 — проверять сайты каждые 15 минут\n"
+            "/news link on / off — ссылка на оригинал\n"
+            "/ai on / off — пересказ ИИ (иначе только перевод)\n"
             "/translate on / off — включить или выключить перевод\n"
             "/translate lang ru — язык перевода (ru, uk, en, de ...)\n"
             "/translate test TEXT — проверить перевод\n"
@@ -935,6 +1013,123 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         send_admin_message(f"✅ Интервал проверки изменён: {display}. Настройка сохранена и переживёт перезапуск.")
         return
 
+    if command in {"/sites", "/site"}:
+        sub_parts = argument.split(maxsplit=2)
+        sub = sub_parts[0].lower() if sub_parts else ""
+        if command == "/sites" or sub in {"", "list"}:
+            feeds = list_feeds()
+            if not feeds:
+                send_admin_message("Список сайтов пуст. Добавь ленту: /site add URL")
+            else:
+                lines = []
+                for number, feed in enumerate(feeds, start=1):
+                    mark = "⚠️" if NEWS_FAILURES.get(feed["url"], 0) else "✅"
+                    lines.append(f"{number}. {mark} {feed['name']}\n   {feed['url']}")
+                send_admin_message("📰 Сайты с новостями:\n\n" + "\n".join(lines))
+            return
+        if sub == "add":
+            url = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+            custom_name = sub_parts[2].strip() if len(sub_parts) > 2 else ""
+            if not re.match(r"https?://\S+$", url):
+                send_admin_message("Формат: /site add https://site.com/feed/ [Название]")
+                return
+            try:
+                feed_title, articles = parse_feed(url)
+            except Exception as exc:
+                send_admin_message(f"❌ Не удалось прочитать ленту: {exc}")
+                return
+            name = custom_name or feed_title or (urlsplit(url).netloc or url)
+            add_feed(url, name)
+            send_admin_message(
+                f"✅ Добавлено: {name} (статей в ленте: {len(articles)}). "
+                "Текущие статьи сохраню как базу, старые новости отправляться не будут."
+            )
+            return
+        if sub == "remove":
+            target = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+            feeds = list_feeds()
+            url = ""
+            if target.isdigit() and 1 <= int(target) <= len(feeds):
+                url = feeds[int(target) - 1]["url"]
+            elif target:
+                url = target
+            if url and remove_feed(url):
+                NEWS_FAILURES.pop(url, None)
+                send_admin_message("🗑 Сайт удалён из мониторинга.")
+            else:
+                send_admin_message("Не нашёл такой сайт. Формат: /site remove НОМЕР (номера в /sites)")
+            return
+        send_admin_message("Используй: /sites, /site add URL, /site remove НОМЕР")
+        return
+
+    if command == "/news":
+        sub_parts = argument.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else ""
+        rest = sub_parts[1].strip() if len(sub_parts) > 1 else ""
+        if sub in {"on", "1", "вкл"}:
+            set_setting("news_enabled", "1")
+            send_admin_message("✅ Новости с сайтов включены.")
+        elif sub in {"off", "0", "выкл"}:
+            set_setting("news_enabled", "0")
+            send_admin_message("⏸ Новости с сайтов выключены.")
+        elif sub == "test":
+            send_admin_message("⏳ Беру свежую статью, это займёт несколько секунд…")
+            try:
+                run_news_test()
+            except Exception as exc:
+                log.exception("News test failed")
+                send_admin_message(f"❌ Тест не удался: {exc}")
+        elif sub == "interval":
+            try:
+                seconds = parse_interval_argument(rest)
+            except ValueError as exc:
+                send_admin_message(f"❌ {exc}\nПример: /news interval 15")
+                return
+            if seconds < 300:
+                send_admin_message("❌ Для сайтов минимальный интервал — 5 минут.")
+                return
+            set_setting("news_interval", str(seconds))
+            send_admin_message(f"✅ Интервал проверки сайтов: {seconds // 60} мин.")
+        elif sub == "link":
+            if rest.lower() in {"on", "1", "вкл"}:
+                set_setting("news_link", "1")
+                send_admin_message("✅ Ссылка на оригинал будет в сообщениях.")
+            elif rest.lower() in {"off", "0", "выкл"}:
+                set_setting("news_link", "0")
+                send_admin_message("✅ Ссылки на оригинал не будет.")
+            else:
+                send_admin_message("Формат: /news link on или /news link off")
+        elif sub in {"", "status"}:
+            state = "включены" if get_setting("news_enabled", "1") == "1" else "выключены"
+            interval_min = int(get_setting("news_interval", str(DEFAULT_NEWS_INTERVAL))) // 60
+            link_state = "да" if get_setting("news_link", "1") == "1" else "нет"
+            ai_state = "включён" if get_setting("ai_enabled", "1") == "1" else "выключен"
+            send_admin_message(
+                f"📰 Новости с сайтов: {state}\n"
+                f"Сайтов: {len(list_feeds())}\n"
+                f"Интервал: {interval_min} мин.\n"
+                f"Максимум за проверку: {NEWS_MAX_PER_CYCLE}\n"
+                f"Ссылка на оригинал: {link_state}\n"
+                f"Пересказ ИИ: {ai_state}"
+            )
+        else:
+            send_admin_message("Используй: /news on, off, test, interval 15, link on|off")
+        return
+
+    if command == "/ai":
+        sub = argument.strip().lower()
+        providers = ", ".join(name for name, _f in ai_providers()) or "нет ключей"
+        if sub in {"on", "1", "вкл"}:
+            set_setting("ai_enabled", "1")
+            send_admin_message(f"✅ Пересказ ИИ включён. Сервисы: {providers}.")
+        elif sub in {"off", "0", "выкл"}:
+            set_setting("ai_enabled", "0")
+            send_admin_message("⏸ Пересказ ИИ выключен: новости приходят с переведённым заголовком и началом текста.")
+        else:
+            state = "включён" if get_setting("ai_enabled", "1") == "1" else "выключен"
+            send_admin_message(f"🤖 Пересказ ИИ: {state}\nСервисы: {providers}\n\n/ai on / off — вкл/выкл")
+        return
+
     if command in {"/translate", "/tr"}:
         sub_parts = argument.split(maxsplit=1)
         sub = sub_parts[0].lower() if sub_parts else ""
@@ -983,11 +1178,13 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         accounts, interval = get_monitoring_config()
         enabled, lang = get_translation_settings()
         translation = f"включён ({lang})" if enabled else "выключен"
+        news_state = "включены" if get_setting("news_enabled", "1") == "1" else "выключены"
         send_admin_message(
             "🟢 Мониторинг запущен.\n"
             f"Аккаунтов: {len(accounts)}\n"
             f"Интервал: {interval // 60} мин.\n"
             f"Перевод: {translation}\n"
+            f"Новости с сайтов: {news_state}\n"
             "Формат уведомлений: только текст новости и медиа, без имени X-аккаунта и ссылки на пост."
         )
         return
@@ -1024,6 +1221,446 @@ def bot_updates_loop() -> None:
         except Exception:
             log.exception("Telegram command polling failed; retrying in 5 seconds")
             time.sleep(5)
+
+
+# --------------------------------------------------------------------------
+# Website news (RSS) with AI summaries
+# --------------------------------------------------------------------------
+
+NEWS_FAILURES: dict[str, int] = {}  # consecutive failed checks per feed URL
+
+
+def list_feeds() -> list[dict[str, Any]]:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        rows = conn.execute("SELECT url, name, initialized FROM feeds ORDER BY rowid").fetchall()
+    return [{"url": r[0], "name": r[1], "initialized": bool(r[2])} for r in rows]
+
+
+def add_feed(url: str, name: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute(
+            "INSERT INTO feeds(url, name, initialized) VALUES(?, ?, 0) "
+            "ON CONFLICT(url) DO UPDATE SET name = excluded.name, initialized = 0",
+            (url, name),
+        )
+        conn.commit()
+
+
+def remove_feed(url: str) -> bool:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        cur = conn.execute("DELETE FROM feeds WHERE url = ?", (url,))
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def set_feed_initialized(url: str) -> None:
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.execute("UPDATE feeds SET initialized = 1 WHERE url = ?", (url,))
+        conn.commit()
+
+
+def normalize_url(url: str) -> str:
+    parts = urlsplit(url.strip())
+    return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+
+
+def _title_key(title: str) -> str:
+    compact = re.sub(r"\W+", "", title.lower())
+    return f"t:{compact[:90]}" if compact else ""
+
+
+def article_keys(article: dict[str, Any]) -> list[str]:
+    keys = [f"u:{normalize_url(article['link'])}", _title_key(article["title"])]
+    return [k for k in keys if k]
+
+
+def is_article_seen(conn: sqlite3.Connection, article: dict[str, Any]) -> bool:
+    for key in article_keys(article):
+        if conn.execute("SELECT 1 FROM seen_articles WHERE key = ?", (key,)).fetchone():
+            return True
+    return False
+
+
+def mark_article_seen(conn: sqlite3.Connection, article: dict[str, Any]) -> None:
+    now = int(time.time())
+    for key in article_keys(article):
+        conn.execute("INSERT OR IGNORE INTO seen_articles(key, ts) VALUES(?, ?)", (key, now))
+    conn.commit()
+
+
+def html_to_text(html: str) -> str:
+    if not html:
+        return ""
+    if BeautifulSoup is not None:
+        text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    else:
+        text = unescape(re.sub(r"<[^>]+>", " ", html))
+    text = re.sub(r"\s+", " ", text).strip()
+    # WordPress feeds append "The post ... appeared first on ..."
+    return re.sub(r"\s*The post .{0,300}? appeared first on .*$", "", text).strip()
+
+
+def extract_og_image(html: str) -> str | None:
+    patterns = (
+        r"<meta[^>]+property=[\"']og:image[\"'][^>]+content=[\"']([^\"']+)[\"']",
+        r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+property=[\"']og:image[\"']",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, html, re.IGNORECASE)
+        if match:
+            return unescape(match.group(1)).strip()
+    return None
+
+
+def extract_article_text(html: str) -> str:
+    if BeautifulSoup is not None:
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "nav", "footer", "aside", "form", "header"]):
+            tag.decompose()
+        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+    else:
+        paragraphs = [html_to_text(p) for p in re.findall(r"<p[^>]*>(.*?)</p>", html, re.S | re.I)]
+    return "\n".join(p for p in paragraphs if len(p) > 60)
+
+
+def entry_image(entry: Any, html: str) -> str | None:
+    for key in ("media_content", "media_thumbnail"):
+        for item in entry.get(key) or []:
+            if item.get("url"):
+                return str(item["url"])
+    for enc in entry.get("enclosures") or []:
+        if str(enc.get("type", "")).startswith("image") and enc.get("href"):
+            return str(enc["href"])
+    for link in entry.get("links") or []:
+        if link.get("rel") == "enclosure" and str(link.get("type", "")).startswith("image") and link.get("href"):
+            return str(link["href"])
+    match = re.search(r"<img[^>]+src=[\"']([^\"']+)[\"']", html or "", re.IGNORECASE)
+    return unescape(match.group(1)) if match else None
+
+
+def parse_feed(url: str) -> tuple[str, list[dict[str, Any]]]:
+    """Download and normalize an RSS/Atom feed. Returns (feed_title, articles)."""
+    if feedparser is None:
+        raise RuntimeError("библиотека feedparser не установлена (добавь её в requirements.txt)")
+    response = web_session.get(url, timeout=(15, 30))
+    response.raise_for_status()
+    parsed = feedparser.parse(response.content)
+    if not parsed.entries:
+        raise RuntimeError("в ленте нет записей (неверный формат или сайт не отдал ленту)")
+    feed_title = str((getattr(parsed, "feed", None) or {}).get("title") or "").strip()
+    articles: list[dict[str, Any]] = []
+    for entry in parsed.entries:
+        link = str(entry.get("link") or "").strip()
+        title = html_to_text(str(entry.get("title") or ""))
+        if not link or not title:
+            continue
+        content_html = ""
+        if entry.get("content"):
+            content_html = str(entry["content"][0].get("value") or "")
+        summary_html = str(entry.get("summary") or "")
+        html = content_html if len(content_html) >= len(summary_html) else summary_html
+        published = 0.0
+        for field in ("published_parsed", "updated_parsed"):
+            if entry.get(field):
+                published = float(calendar.timegm(entry[field]))
+                break
+        articles.append(
+            {
+                "title": title,
+                "link": link,
+                "published": published,
+                "text": html_to_text(html),
+                "image": entry_image(entry, html),
+            }
+        )
+    return feed_title, articles
+
+
+SUMMARY_PROMPT = """You are an editor of a pop-culture news feed. Read the article and write in the language with ISO code "{lang}".
+Output exactly two parts separated by one blank line:
+1) a short headline (max 100 characters), translated from the original headline;
+2) a detailed summary of {min_s}-{max_s} sentences: what happened, who is involved, the key facts (dates, numbers, titles, places), and the background or reaction if the article mentions it.
+Rules: use only facts from the text and add nothing (if the article is very short, write fewer sentences instead of inventing details); keep names of people, films, TV shows, albums, songs, groups and brands in their original Latin spelling; no opinions, no clickbait, no emojis, no markdown, no preamble.
+
+Original headline: {title}
+
+Article:
+{text}
+"""
+
+
+def _ai_gemini(prompt: str) -> str:
+    response = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_API_KEY},
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
+        },
+        timeout=(10, 60),
+    )
+    response.raise_for_status()
+    parts = response.json()["candidates"][0]["content"]["parts"]
+    return "".join(str(part.get("text") or "") for part in parts)
+
+
+def _ai_groq(prompt: str) -> str:
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+        json={
+            "model": GROQ_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.3,
+            "max_tokens": 1200,
+        },
+        timeout=(10, 60),
+    )
+    response.raise_for_status()
+    return str(response.json()["choices"][0]["message"]["content"])
+
+
+def ai_providers() -> list[tuple[str, Any]]:
+    providers: list[tuple[str, Any]] = []
+    if GEMINI_API_KEY:
+        providers.append((f"Gemini ({GEMINI_MODEL})", _ai_gemini))
+    if GROQ_API_KEY:
+        providers.append((f"Groq ({GROQ_MODEL})", _ai_groq))
+    return providers
+
+
+def parse_ai_output(output: str) -> tuple[str, str] | None:
+    cleaned = output.replace("**", "").replace("__", "").strip()
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    title = re.sub(r"^(?:headline|title|заголовок)\s*[:\-—]\s*", "", lines[0], flags=re.IGNORECASE).strip()
+    summary = " ".join(lines[1:])
+    summary = re.sub(r"^(?:summary|summary of the article|краткое содержание|пересказ)\s*[:\-—]\s*", "", summary, flags=re.IGNORECASE)
+    if not title or not summary:
+        return None
+    return title[:200], summary.strip()
+
+
+def ai_summarize(title: str, text: str, lang: str) -> tuple[str, str] | None:
+    """Return (headline, summary) from the first working AI provider, else None."""
+    if len(text) < 120:
+        return None
+    prompt = SUMMARY_PROMPT.format(
+        lang=lang,
+        title=title,
+        text=text[:8000],
+        min_s=NEWS_SUMMARY_SENTENCES,
+        max_s=NEWS_SUMMARY_SENTENCES + 2,
+    )
+    for name, func in ai_providers():
+        try:
+            result = parse_ai_output(func(prompt))
+            if result:
+                return result
+            log.warning("%s returned an unexpected answer format", name)
+        except Exception as exc:
+            log.warning("%s summarization failed: %s", name, exc)
+    return None
+
+
+def fallback_summary(title: str, text: str, lang: str) -> tuple[str, str]:
+    """No AI available: translated headline plus a short translated excerpt."""
+    excerpt = text[:700]
+    if len(text) > 700:
+        excerpt = excerpt.rsplit(" ", 1)[0] + "…"
+    source = title + (f"\n\n{excerpt}" if excerpt else "")
+    translated, _note = translate_text(source, lang)
+    if translated:
+        head, _, rest = translated.partition("\n")
+        return head.strip(), rest.strip()
+    return title, excerpt
+
+
+def build_news_texts(title: str, summary: str, link: str, show_link: bool) -> tuple[str, str | None]:
+    """Return (caption, extra_text).
+
+    If headline + summary + link fit into a photo caption (1024 chars), extra_text is
+    None. Otherwise the caption is only the headline and the full summary with the
+    link goes into a follow-up message, so long summaries are never cut off.
+    """
+    head = f"📰 {title.strip()[:200]}"
+    tail = f"\n\n{link}" if (show_link and link) else ""
+    summary = summary.strip()
+    body = f"\n\n{summary}" if summary else ""
+    full = head + body + tail
+    if len(full) <= 1000:
+        return full, None
+    extra = (summary + tail).strip()
+    return head, extra[:3900]
+
+
+def compose_article(article: dict[str, Any]) -> tuple[str, str | None, str | None]:
+    """Fetch missing text/image from the article page and build the Telegram texts."""
+    link = article["link"]
+    text = article["text"]
+    image = article["image"]
+    if (len(text) < 600 or not image) and link:
+        try:
+            page = web_session.get(link, timeout=(10, 25))
+            page.raise_for_status()
+            page_html = page.content.decode("utf-8", errors="replace")
+            if len(text) < 600:
+                page_text = extract_article_text(page_html)
+                if len(page_text) > len(text):
+                    text = page_text
+            if not image:
+                image = extract_og_image(page_html)
+        except requests.RequestException as exc:
+            log.warning("Could not open article page %s: %s", link, exc)
+    _enabled, lang = get_translation_settings()
+    result = None
+    if get_setting("ai_enabled", "1") == "1":
+        result = ai_summarize(article["title"], text, lang)
+    title, summary = result if result else fallback_summary(article["title"], text, lang)
+    show_link = get_setting("news_link", "1") == "1"
+    caption, extra = build_news_texts(title, summary, link, show_link)
+    return caption, extra, image
+
+
+def send_article(caption: str, extra: str | None, image_url: str | None) -> None:
+    media = download_media("photo", [image_url], 0, web_session) if image_url else None
+    if media:
+        try:
+            send_one_media(media, caption)
+        except Exception as exc:
+            log.warning("News image upload failed (%s); sending text only", exc)
+        else:
+            if extra:
+                # The photo is already delivered; do not raise (a retry would duplicate it).
+                for attempt in (1, 2):
+                    try:
+                        send_text(extra)
+                        break
+                    except Exception as exc:
+                        log.warning("Could not send news text after photo (attempt %d/2): %s", attempt, exc)
+                        time.sleep(2)
+            return
+    send_text(caption + (f"\n\n{extra}" if extra else ""))
+
+
+def run_news_test() -> None:
+    for feed in list_feeds():
+        try:
+            _title, articles = parse_feed(feed["url"])
+        except Exception as exc:
+            send_admin_message(f"⚠️ {feed['name']}: {exc}")
+            continue
+        if not articles:
+            continue
+        newest = max(articles, key=lambda a: a["published"])
+        caption, extra, image = compose_article(newest)
+        send_article(caption, extra, image)
+        return
+    send_admin_message("❌ Не удалось получить ни одной статьи ни с одного сайта.")
+
+
+def check_feeds_once(conn: sqlite3.Connection, send_failures: dict[str, int]) -> None:
+    fresh: list[dict[str, Any]] = []
+    for feed in list_feeds():
+        url = feed["url"]
+        try:
+            _title, articles = parse_feed(url)
+        except Exception as exc:
+            count = NEWS_FAILURES.get(url, 0) + 1
+            NEWS_FAILURES[url] = count
+            log_fn = log.error if count >= FAILURE_ALERT_THRESHOLD else log.warning
+            log_fn("News feed %s failed (%d in a row): %s", feed["name"], count, exc)
+            if count == FAILURE_ALERT_THRESHOLD:
+                try:
+                    send_admin_message(f"⚠️ Сайт «{feed['name']}» не отдаёт ленту {count} проверок подряд: {exc}")
+                except Exception:
+                    log.warning("Could not send feed failure alert")
+            time.sleep(1)
+            continue
+        if NEWS_FAILURES.pop(url, 0) >= FAILURE_ALERT_THRESHOLD:
+            try:
+                send_admin_message(f"✅ Сайт «{feed['name']}» снова отдаёт ленту.")
+            except Exception:
+                pass
+        if not feed["initialized"]:
+            for article in articles:
+                mark_article_seen(conn, article)
+            set_feed_initialized(url)
+            log.info("News feed %s: first run — saved %d articles as baseline", feed["name"], len(articles))
+            time.sleep(1)
+            continue
+        for article in articles:
+            if is_article_seen(conn, article):
+                continue
+            article["feed_name"] = feed["name"]
+            fresh.append(article)
+        time.sleep(1)
+
+    # Drop duplicates across feeds, skip stale items.
+    unique: list[dict[str, Any]] = []
+    batch_keys: set[str] = set()
+    cutoff = time.time() - NEWS_MAX_AGE_HOURS * 3600
+    for article in sorted(fresh, key=lambda a: a["published"], reverse=True):
+        keys = article_keys(article)
+        if any(k in batch_keys for k in keys):
+            mark_article_seen(conn, article)
+            continue
+        batch_keys.update(keys)
+        if article["published"] and article["published"] < cutoff:
+            mark_article_seen(conn, article)
+            continue
+        unique.append(article)
+
+    chosen = unique[:NEWS_MAX_PER_CYCLE]
+    for skipped in unique[NEWS_MAX_PER_CYCLE:]:
+        mark_article_seen(conn, skipped)
+    if len(unique) > len(chosen):
+        log.info("News: %d more new article(s) skipped to avoid flooding the chat", len(unique) - len(chosen))
+
+    for article in reversed(chosen):  # oldest first
+        key = article_keys(article)[0]
+        try:
+            caption, extra, image = compose_article(article)
+            send_article(caption, extra, image)
+            mark_article_seen(conn, article)
+            send_failures.pop(key, None)
+            log.info("News sent: %s (%s)", article["title"][:80], article.get("feed_name"))
+        except Exception:
+            count = send_failures.get(key, 0) + 1
+            send_failures[key] = count
+            log.exception("Failed to send news article %s (attempt %d)", article["link"], count)
+            if count >= 3:
+                mark_article_seen(conn, article)
+
+
+def news_loop() -> None:
+    if feedparser is None:
+        log.warning("feedparser is not installed: website news is disabled (add feedparser to requirements.txt)")
+        return
+    conn = db_connect()
+    log.info("News monitor worker started")
+    send_failures: dict[str, int] = {}
+    while True:
+        cycle_started = time.time()
+        interval = DEFAULT_NEWS_INTERVAL
+        try:
+            interval = max(300, int(get_setting("news_interval", str(DEFAULT_NEWS_INTERVAL))))
+            if get_setting("news_enabled", "1") == "1":
+                check_feeds_once(conn, send_failures)
+                conn.execute("DELETE FROM seen_articles WHERE ts < ?", (int(time.time()) - 60 * 86400,))
+                conn.commit()
+        except Exception:
+            log.exception("News cycle failed")
+        while True:
+            try:
+                current = max(300, int(get_setting("news_interval", str(DEFAULT_NEWS_INTERVAL))))
+            except Exception:
+                current = interval
+            remaining = current - (time.time() - cycle_started)
+            if remaining <= 0:
+                break
+            time.sleep(min(5, remaining))
 
 
 # --------------------------------------------------------------------------
@@ -1124,6 +1761,8 @@ def main() -> None:
     conn.close()
     monitor_thread = threading.Thread(target=monitor_loop, name="x-monitor", daemon=True)
     monitor_thread.start()
+    news_thread = threading.Thread(target=news_loop, name="news-monitor", daemon=True)
+    news_thread.start()
     bot_updates_loop()
 
 
