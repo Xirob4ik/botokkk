@@ -11,7 +11,7 @@ import os
 import re
 import sqlite3
 import threading
-import time
+time
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
 
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -60,7 +60,19 @@ TRANSLATE_CHUNK_LIMIT = 1800
 # Website news + AI summaries. Free keys: Gemini (aistudio.google.com),
 # Groq (console.groq.com). Model names change often, so they live in env vars.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+# Можно переопределить одной моделью через GEMINI_MODEL, иначе перебираем список
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "").strip()
+# Актуальные бесплатные модели (декабрь 2026). Порядок = приоритет.
+GEMINI_MODELS = [
+    m.strip() for m in os.getenv(
+        "GEMINI_MODELS",
+        "gemini-3.8-flash,gemini-3.6-flash,gemini-4-hydrogen,gemini-3.1-flash-lite,gemini-2.5-flash-lite"
+    ).split(",") if m.strip()
+]
+if GEMINI_MODEL:
+    # Если явно указали одну модель — ставим её первой
+    GEMINI_MODELS = [GEMINI_MODEL] + [m for m in GEMINI_MODELS if m != GEMINI_MODEL]
+
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 DEFAULT_NEWS_INTERVAL = int(os.getenv("NEWS_INTERVAL", "900"))  # 15 minutes
@@ -1390,18 +1402,34 @@ Article:
 
 
 def _ai_gemini(prompt: str) -> str:
-    response = requests.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-        headers={"x-goog-api-key": GEMINI_API_KEY},
-        json={
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
-        },
-        timeout=(10, 60),
-    )
-    response.raise_for_status()
-    parts = response.json()["candidates"][0]["content"]["parts"]
-    return "".join(str(part.get("text") or "") for part in parts)
+    """Пробует несколько моделей Gemini по очереди."""
+    last_error: Exception | None = None
+    for model in GEMINI_MODELS:
+        try:
+            response = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2048},
+                },
+                timeout=(10, 60),
+            )
+            if response.status_code in (400, 404):
+                log.warning("Gemini model %s unavailable (%s), trying next…", model, response.status_code)
+                last_error = requests.HTTPError(f"{response.status_code} for {model}")
+                continue
+            response.raise_for_status()
+            parts = response.json()["candidates"][0]["content"]["parts"]
+            text = "".join(str(part.get("text") or "") for part in parts)
+            if text.strip():
+                log.info("Gemini used model: %s", model)
+                return text
+        except Exception as exc:
+            log.warning("Gemini model %s failed: %s", model, exc)
+            last_error = exc
+            continue
+    raise RuntimeError(f"All Gemini models failed. Last error: {last_error}")
 
 
 def _ai_groq(prompt: str) -> str:
@@ -1423,7 +1451,7 @@ def _ai_groq(prompt: str) -> str:
 def ai_providers() -> list[tuple[str, Any]]:
     providers: list[tuple[str, Any]] = []
     if GEMINI_API_KEY:
-        providers.append((f"Gemini ({GEMINI_MODEL})", _ai_gemini))
+        providers.append((f"Gemini ({', '.join(GEMINI_MODELS[:2])}…)", _ai_gemini))
     if GROQ_API_KEY:
         providers.append((f"Groq ({GROQ_MODEL})", _ai_groq))
     return providers
