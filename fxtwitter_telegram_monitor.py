@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from html import unescape
+from html import escape as html_escape, unescape
 from urllib.parse import quote, urlparse, urlsplit, urlunsplit
 
 import requests
@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
 
-APP_VERSION = "3.3"
+APP_VERSION = "3.4"
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -77,8 +77,10 @@ NEWS_ARTICLE_PAUSE = float(os.getenv("NEWS_ARTICLE_PAUSE", "3"))
 DEFAULT_NEWS_INTERVAL = int(os.getenv("NEWS_INTERVAL", "900"))  # 15 minutes
 NEWS_MAX_PER_CYCLE = int(os.getenv("NEWS_MAX_PER_CYCLE", "5"))
 NEWS_MAX_AGE_HOURS = int(os.getenv("NEWS_MAX_AGE_HOURS", "48"))
-# Minimum number of sentences in the AI summary (the model may write up to +2).
-NEWS_SUMMARY_SENTENCES = max(2, int(os.getenv("NEWS_SUMMARY_SENTENCES", "5")))
+# Number of sentences in the AI summary: NEWS_SUMMARY_SENTENCES to NEWS_SUMMARY_SENTENCES + 1.
+NEWS_SUMMARY_SENTENCES = max(2, int(os.getenv("NEWS_SUMMARY_SENTENCES", "4")))
+# The whole message must fit a Telegram photo caption (1024 characters).
+NEWS_SUMMARY_MAX_CHARS = max(300, int(os.getenv("NEWS_SUMMARY_MAX_CHARS", "750")))
 DEFAULT_FEEDS = [
     ("Billboard", "https://www.billboard.com/feed/"),
     ("Billboard Music News", "https://www.billboard.com/c/music/music-news/feed/"),
@@ -257,6 +259,11 @@ def db_connect() -> sqlite3.Connection:
         conn.execute("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('feeds_bootstrapped', '1')")
     elif legacy_rows:
         conn.execute("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('feeds_bootstrapped', '1')")
+    # v3.4: the article link is now a separate message; switch it on once
+    # (later changes through /news link on|off are kept).
+    if not conn.execute("SELECT 1 FROM bot_settings WHERE key = 'news_link_separate_v34'").fetchone():
+        conn.execute("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('news_link', '1')")
+        conn.execute("INSERT OR REPLACE INTO bot_settings(key, value) VALUES('news_link_separate_v34', '1')")
     conn.commit()
     return conn
 
@@ -860,17 +867,22 @@ def maybe_translate(text: str) -> str:
         return text
 
 
-def send_text(text: str) -> None:
+def send_text(text: str, parse_mode: str | None = None) -> None:
     if len(text) > 4000:
         text = text[:3980].rstrip() + "…"
-    telegram_call("sendMessage", {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True})
+    data: dict[str, Any] = {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": True}
+    if parse_mode:
+        data["parse_mode"] = parse_mode
+    telegram_call("sendMessage", data)
 
 
-def send_one_media(media: DownloadedMedia, caption: str) -> None:
+def send_one_media(media: DownloadedMedia, caption: str, parse_mode: str | None = None) -> None:
     method = "sendPhoto" if media.kind == "photo" else "sendVideo"
     field = "photo" if media.kind == "photo" else "video"
     files = {field: (media.filename, media.data, media.content_type)}
     data: dict[str, Any] = {"chat_id": CHAT_ID, "caption": caption}
+    if parse_mode:
+        data["parse_mode"] = parse_mode
     if media.kind == "video":
         data["supports_streaming"] = "true"
     telegram_call(method, data, files)
@@ -1001,7 +1013,7 @@ def handle_bot_command(message: dict[str, Any]) -> None:
             "/news on / off — новости с сайтов вкл/выкл\n"
             "/news test — прислать пробную новость\n"
             "/news interval 15 — проверять сайты каждые 15 минут\n"
-            "/news link on / off — ссылка на оригинал\n"
+            "/news link on / off — ссылка на статью отдельным сообщением\n"
             "/ai on / off — пересказ ИИ (иначе только перевод)\n"
             "/translate on / off — включить или выключить перевод\n"
             "/translate lang ru — язык перевода (ru, uk, en, de ...)\n"
@@ -1151,10 +1163,10 @@ def handle_bot_command(message: dict[str, Any]) -> None:
         elif sub == "link":
             if rest.lower() in {"on", "1", "вкл"}:
                 set_setting("news_link", "1")
-                send_admin_message("✅ Ссылка на оригинал будет в сообщениях.")
+                send_admin_message("✅ Ссылка на статью будет приходить отдельным сообщением.")
             elif rest.lower() in {"off", "0", "выкл"}:
                 set_setting("news_link", "0")
-                send_admin_message("✅ Ссылки на оригинал не будет.")
+                send_admin_message("✅ Ссылка на статью приходить не будет.")
             else:
                 send_admin_message("Формат: /news link on или /news link off")
         elif sub in {"", "status"}:
@@ -1444,7 +1456,7 @@ def parse_feed(url: str) -> tuple[str, list[dict[str, Any]]]:
 SUMMARY_PROMPT = """You are an editor of a pop-culture news feed. Read the article and write in the language with ISO code "{lang}".
 Output exactly two parts separated by one blank line:
 1) a short headline (max 100 characters), translated from the original headline;
-2) a detailed summary of {min_s}-{max_s} sentences: what happened, who is involved, the key facts (dates, numbers, titles, places), and the background or reaction if the article mentions it.
+2) a summary of {min_s}-{max_s} sentences and at most {max_chars} characters in total: what happened, who is involved and the most important facts (dates, numbers, titles). Skip minor details.
 Rules: use only facts from the text and add nothing (if the article is very short, write fewer sentences instead of inventing details); keep names of people, films, TV shows, albums, songs, groups and brands in their original Latin spelling; no opinions, no clickbait, no emojis, no markdown, no preamble.
 
 Original headline: {title}
@@ -1567,7 +1579,8 @@ def ai_summarize(title: str, text: str, lang: str) -> tuple[str, str] | None:
         title=title,
         text=text[:NEWS_AI_INPUT_CHARS],
         min_s=NEWS_SUMMARY_SENTENCES,
-        max_s=NEWS_SUMMARY_SENTENCES + 2,
+        max_s=NEWS_SUMMARY_SENTENCES + 1,
+        max_chars=NEWS_SUMMARY_MAX_CHARS,
     )
     for name, func in ai_providers():
         try:
@@ -1597,26 +1610,40 @@ def fallback_summary(title: str, text: str, lang: str) -> tuple[str, str]:
     return title, excerpt
 
 
-def build_news_texts(title: str, summary: str, link: str, show_link: bool) -> tuple[str, str | None]:
-    """Return (caption, extra_text).
+def trim_to_sentences(text: str, limit: int) -> str:
+    """Shorten text to `limit` characters at a sentence boundary (never mid-sentence if avoidable)."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    ends = [m.end() for m in re.finditer(r"[.!?…](?=\s|$)", window)]
+    if ends and ends[-1] >= limit * 0.5:
+        return window[: ends[-1]].strip()
+    return window.rsplit(" ", 1)[0].rstrip(",;:- ") + "…"
 
-    If headline + summary + link fit into a photo caption (1024 chars), extra_text is
-    None. Otherwise the caption is only the headline and the full summary with the
-    link goes into a follow-up message, so long summaries are never cut off.
-    """
-    head = f"📰 {title.strip()[:200]}"
-    tail = f"\n\n{link}" if (show_link and link) else ""
-    summary = summary.strip()
-    body = f"\n\n{summary}" if summary else ""
-    full = head + body + tail
-    if len(full) <= 1000:
-        return full, None
-    extra = (summary + tail).strip()
-    return head, extra[:3900]
+
+def limit_sentences(text: str, max_sentences: int) -> str:
+    """Keep at most `max_sentences` sentences (the model sometimes writes more than asked)."""
+    sentences = re.split(r"(?<=[.!?…])\s+(?=[A-ZА-ЯЁ«\"“(])", text.strip())
+    if len(sentences) <= max_sentences:
+        return text.strip()
+    return " ".join(sentences[:max_sentences]).strip()
+
+
+def build_news_message(title: str, summary: str) -> str:
+    """One HTML message: bold headline, blank line, short summary. Fits a photo caption."""
+    head = title.strip()[:180]
+    summary = limit_sentences(summary, NEWS_SUMMARY_SENTENCES + 1)
+    budget = 1000 - len(head) - 2
+    body = trim_to_sentences(summary, budget) if summary else ""
+    message = f"<b>{html_escape(head, quote=False)}</b>"
+    if body:
+        message += "\n\n" + html_escape(body, quote=False)
+    return message
 
 
 def compose_article(article: dict[str, Any]) -> tuple[str, str | None, str | None]:
-    """Fetch missing text/image from the article page and build the Telegram texts."""
+    """Fetch missing text/image from the article page; return (html_message, link_or_None, image)."""
     link = article["link"]
     text = article["text"]
     image = article["image"]
@@ -1638,30 +1665,35 @@ def compose_article(article: dict[str, Any]) -> tuple[str, str | None, str | Non
     if setting_on("ai_enabled", True):
         result = ai_summarize(article["title"], text, lang)
     title, summary = result if result else fallback_summary(article["title"], text, lang)
-    show_link = setting_on("news_link", True)
-    caption, extra = build_news_texts(title, summary, link, show_link)
-    return caption, extra, image
+    message = build_news_message(title, summary)
+    return message, (link if setting_on("news_link", True) and link else None), image
 
 
-def send_article(caption: str, extra: str | None, image_url: str | None) -> None:
+def send_article(message: str, link: str | None, image_url: str | None) -> None:
+    """Send one message (photo + caption, or text), then the bare link as its own message."""
+    sent = False
     media = download_media("photo", [image_url], 0, web_session) if image_url else None
     if media:
         try:
-            send_one_media(media, caption)
+            send_one_media(media, message, parse_mode="HTML")
+            sent = True
         except Exception as exc:
             log.warning("News image upload failed (%s); sending text only", exc)
-        else:
-            if extra:
-                # The photo is already delivered; do not raise (a retry would duplicate it).
-                for attempt in (1, 2):
-                    try:
-                        send_text(extra)
-                        break
-                    except Exception as exc:
-                        log.warning("Could not send news text after photo (attempt %d/2): %s", attempt, exc)
-                        time.sleep(2)
-            return
-    send_text(caption + (f"\n\n{extra}" if extra else ""))
+    if not sent:
+        try:
+            send_text(message, parse_mode="HTML")
+        except Exception as exc:
+            log.warning("HTML message rejected (%s); sending as plain text", exc)
+            send_text(re.sub(r"</?b>", "", unescape(message)))
+    if link:
+        # The article itself is already delivered; do not raise (a retry would duplicate it).
+        for attempt in (1, 2):
+            try:
+                send_text(link)
+                break
+            except Exception as exc:
+                log.warning("Could not send article link (attempt %d/2): %s", attempt, exc)
+                time.sleep(2)
 
 
 def run_news_test() -> None:
@@ -1674,8 +1706,8 @@ def run_news_test() -> None:
         if not articles:
             continue
         newest = max(articles, key=lambda a: a["published"])
-        caption, extra, image = compose_article(newest)
-        send_article(caption, extra, image)
+        message, link, image = compose_article(newest)
+        send_article(message, link, image)
         return
     send_admin_message("❌ Не удалось получить ни одной статьи ни с одного сайта.")
 
@@ -1741,8 +1773,8 @@ def check_feeds_once(conn: sqlite3.Connection, send_failures: dict[str, int]) ->
     for article in reversed(chosen):  # oldest first
         key = article_keys(article)[0]
         try:
-            caption, extra, image = compose_article(article)
-            send_article(caption, extra, image)
+            message, link, image = compose_article(article)
+            send_article(message, link, image)
             mark_article_seen(conn, article)
             send_failures.pop(key, None)
             time.sleep(NEWS_ARTICLE_PAUSE)
